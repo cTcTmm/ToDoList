@@ -1,0 +1,20 @@
+# ---- 构建产物（由 build.ps1 生成，不入库） ----
+/bin/
+/preview/out/
+
+# ---- 测试/运行产生的临时数据 ----
+selftest-data/
+/tasks.json
+/tasks.json.bad-*
+*.bad-*
+
+# ---- 编译器与脚本日志 ----
+csc.out.txt
+csc.err.txt
+*.out.txt
+*.err.txt
+
+# ---- 系统垃圾 ----
+Thumbs.db
+desktop.ini
+.DS_Store
