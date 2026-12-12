@@ -1,0 +1,56 @@
+name: Release
+
+# 推一个 v* 的 tag 就自动：编译 → 打包 → 发布 Release
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 取出代码
+        uses: actions/checkout@v4
+
+      - name: 确认构建工具链
+        shell: pwsh
+        run: |
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { Write-Error "找不到 csc.exe" }
+          Write-Host "csc: $csc"
+          Get-ChildItem 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\PresentationFramework.dll' |
+            Select-Object FullName, Length | Format-List
+
+      - name: 编译 exe
+        shell: pwsh
+        run: .\build.ps1 -Target app
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = 'pkg'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'bin\待办清单.exe' $stage
+          Copy-Item 'README.md' (Join-Path $stage '使用说明.md')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "FocusTodo-$tag.zip" -Force
+          Get-Item "FocusTodo-$tag.zip" | Select-Object Name, Length | Format-List
+
+      - name: 发布 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zip = "FocusTodo-$tag.zip"
+          $notes = "RELEASE-$tag.md"
+          if (Test-Path $notes) {
+            gh release create $tag $zip --title "待办清单 $tag" --notes-file $notes
+          } else {
+            gh release create $tag $zip --title "待办清单 $tag" --generate-notes
+          }
+          gh release view $tag --json tagName,name,assets --jq '.tagName + " | " + .name'
