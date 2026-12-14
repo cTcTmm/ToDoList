@@ -1,8 +1,8 @@
 name: Restore releases
 
-# 手动触发：把"有 tag 但没有 Release"的版本全部补发出来。
+# 手动触发：把"有 tag 但没有 Release"的版本补发出来。
 # 用途：Release 被删掉、或当初发布失败时，点一下就能补齐。
-# 幂等：已经有 Release 的 tag 会被跳过，随便点多少次都安全。
+# 幂等：已经存在的 Release 会被识别并跳过，随便点多少次都安全。
 on:
   workflow_dispatch:
 
@@ -14,44 +14,44 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: 取出代码与全部 tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: 找出缺 Release 的 tag
-        id: find
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $missing = @()
-          $all = git tag --list 'v*' --sort=v:refname
-          foreach ($t in $all) {
-            gh release view $t --json tagName 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { $missing += $t }
-          }
-          Write-Host "全部 tag: $($all -join ', ')"
-          if ($missing.Count -eq 0) {
-            Write-Host "没有缺失的 Release，什么都不用做"
-            "tags=" >> $env:GITHUB_OUTPUT
-          } else {
-            Write-Host "缺 Release: $($missing -join ', ')"
-            "tags=$($missing -join ',')" >> $env:GITHUB_OUTPUT
-          }
-
       - name: 逐个编译并发布
-        if: steps.find.outputs.tags != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tags = "${{ steps.find.outputs.tags }}".Split(',') | Where-Object { $_ }
+          # Actions 默认把原生命令的非零退出码当成致命错误（gh release view 在
+          # Release 不存在时正好返回 1），会把整个步骤打断。这里改成自己判断。
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          git fetch --tags --force
+          $tags = @(git tag --list 'v*' --sort=v:refname)
+          if ($tags.Count -eq 0) { throw "没有找到任何 v* tag" }
+          Write-Host ("全部 tag: " + ($tags -join ', '))
+
+          $created = 0
+          $skipped = 0
+
           foreach ($t in $tags) {
             Write-Host "==================== $t ===================="
+
+            # 已经有 Release 就跳过（输出里带 not found / 404 即视为不存在）
+            $check = (gh release view $t --json tagName 2>&1 | Out-String)
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "$t 已有 Release，跳过"
+              $skipped++
+              continue
+            }
+
             git checkout --force $t
             if ($LASTEXITCODE -ne 0) { throw "切换到 $t 失败" }
 
             .\build.ps1 -Target app
+            if (-not (Test-Path 'bin\待办清单.exe')) { throw "$t 编译没有产出 exe" }
 
             $stage = 'pkg'
             if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -60,15 +60,28 @@ jobs:
             if (Test-Path 'README.md') { Copy-Item 'README.md' (Join-Path $stage '使用说明.md') }
 
             $zip = "FocusTodo-$t.zip"
+            if (Test-Path $zip) { Remove-Item $zip -Force }
             Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-            Write-Host "包: $zip  $((Get-Item $zip).Length) 字节"
+            Write-Host ("包: " + $zip + "  " + (Get-Item $zip).Length + " 字节")
 
             $notes = "RELEASE-$t.md"
+            $result = ''
             if (Test-Path $notes) {
-              gh release create $t $zip --title "待办清单 $t" --notes-file $notes
+              $result = (gh release create $t $zip --title "待办清单 $t" --notes-file $notes 2>&1 | Out-String)
             } else {
-              gh release create $t $zip --title "待办清单 $t" --generate-notes
+              $result = (gh release create $t $zip --title "待办清单 $t" --generate-notes 2>&1 | Out-String)
             }
-            if ($LASTEXITCODE -ne 0) { throw "发布 $t 失败" }
-            Write-Host "$t 发布完成"
+
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "$t 发布完成"
+              $created++
+            } elseif ($result -match 'already_exists|already exists|Release exists') {
+              Write-Host "$t 的 Release 已存在（并发创建），跳过"
+              $skipped++
+            } else {
+              Write-Host $result
+              throw "发布 $t 失败"
+            }
           }
+
+          Write-Host ("==== 完成：新建 " + $created + " 个，跳过 " + $skipped + " 个 ====")
