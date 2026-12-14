@@ -601,6 +601,39 @@ namespace FocusTodo
             Check(Startup.BuildQueryArgs().Contains("/query"), "能查询任务是否存在");
             Console.WriteLine("  [参数] " + createArgs);
 
+            Console.WriteLine("== 25. 托盘菜单点外面会关（管理员权限下的点击收不到）=");
+            // 判定逻辑：落在菜单矩形外才关，落在里面交给菜单自己处理
+            Rect menuRect = new Rect(100, 100, 200, 150);
+            Check(!MenuDismiss.ShouldDismiss(menuRect, 150, 150), "点在菜单内部：不关闭");
+            Check(!MenuDismiss.ShouldDismiss(menuRect, 100, 100), "点在菜单左上角边界：不关闭");
+            Check(!MenuDismiss.ShouldDismiss(menuRect, 299, 249), "点在菜单右下角内侧：不关闭");
+            Check(MenuDismiss.ShouldDismiss(menuRect, 50, 50), "点在菜单左上外侧（桌面空白）：关闭");
+            Check(MenuDismiss.ShouldDismiss(menuRect, 400, 400), "点在菜单右下外侧：关闭");
+            Check(MenuDismiss.ShouldDismiss(menuRect, 150, 60), "点在菜单正上方：关闭");
+            // 还没量到矩形时不能关，否则菜单刚弹出就被自己关掉
+            Check(!MenuDismiss.ShouldDismiss(Rect.Empty, 10, 10), "矩形为空（刚打开还没量到）：不关闭");
+            Check(!MenuDismiss.ShouldDismiss(new Rect(0, 0, 0, 0), 10, 10), "零尺寸矩形：不关闭");
+
+            // 钩子必须真的装上，否则"点外面关闭"根本不生效
+            bool hookOk = false;
+            try
+            {
+                System.Windows.Controls.ContextMenu probeMenu = new System.Windows.Controls.ContextMenu();
+                MenuDismiss dismissHook = MenuDismiss.Attach(probeMenu);
+                // 不真正打开菜单，只验证钩子本身能装
+                System.Reflection.MethodInfo install = typeof(MenuDismiss).GetMethod(
+                    "Install", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (install != null && dismissHook != null) install.Invoke(dismissHook, null);
+                hookOk = dismissHook != null && dismissHook.Installed;
+                MenuDismiss.Detach();
+                Check(!dismissHook.Installed, "卸载后钩子已移除");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  [诊断] 钩子安装异常: " + ex.Message);
+            }
+            Check(hookOk, "低级鼠标钩子能成功安装（否则点桌面不会关闭菜单）");
+
             Console.WriteLine();
             Console.WriteLine("RESULT  pass=" + _pass + "  fail=" + _fail);
         }

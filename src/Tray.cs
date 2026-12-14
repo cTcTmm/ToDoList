@@ -188,6 +188,9 @@ namespace FocusTodo
         {
             ContextMenu menu = BuildMenu();
             menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+            // 点菜单外面（包括桌面、别的程序）就关掉。管理员权限下 WPF 收不到那些点击，
+            // 所以靠 MenuDismiss 的低级鼠标钩子来判断。
+            MenuDismiss.Attach(menu);
             menu.IsOpen = true;
         }
 
