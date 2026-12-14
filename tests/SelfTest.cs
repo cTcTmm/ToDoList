@@ -519,7 +519,7 @@ namespace FocusTodo
                 Check(false, "小球测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
 
-            Console.WriteLine("== 23. 显示/隐藏切换（托盘左键与全局快捷键）=");
+            Console.WriteLine("== 23. 显示/隐藏：左键只显示，快捷键切换 =");
             try
             {
                 TestHost th2 = new TestHost();
@@ -530,28 +530,34 @@ namespace FocusTodo
                 tw.Show();
                 Check(tw.IsVisible, "先显示出来");
 
-                // 关键回归：窗口在后台（不是活动窗口）时，一次切换就应该隐藏。
-                // 之前多判了 IsActive，导致第一次只把窗口激活、第二次才隐藏 —— "要摁两次"。
-                tw.ToggleForTest();
-                Check(!tw.IsVisible, "窗口在后台时，切换一次就隐藏（不需要摁两次）");
-
-                tw.ToggleForTest();
-                Check(tw.IsVisible, "再切换一次，窗口回来");
-
-                tw.ToggleForTest();
-                Check(!tw.IsVisible, "第三次切换又隐藏（来回都灵）");
-
-                // ShowFromTray 只负责显示，不做切换（供托盘不可用等场景调用）
+                // 托盘左键 = 只显示：可见时再点也不会收起来
                 tw.ShowFromTray();
-                Check(tw.IsVisible, "ShowFromTray 只显示");
+                Check(tw.IsVisible, "左键（只显示）：窗口可见时再点仍是可见");
                 tw.ShowFromTray();
-                Check(tw.IsVisible, "重复调用 ShowFromTray 不会又藏起来");
+                Check(tw.IsVisible, "连点两次左键也不会把窗口收起来");
+
+                // 全局快捷键 = 显示/隐藏切换，且后台时一次按键就生效
+                tw.ToggleForTest();
+                Check(!tw.IsVisible, "快捷键：一次按键就隐藏（不需要摁两次）");
+                tw.ToggleForTest();
+                Check(tw.IsVisible, "快捷键：再按一次窗口回来");
+                tw.ToggleForTest();
+                Check(!tw.IsVisible, "快捷键：第三次又隐藏（来回都灵）");
+
+                // 从隐藏状态用左键唤回
+                tw.ShowFromTray();
+                Check(tw.IsVisible, "左键能从托盘唤回");
                 tw.Close();
             }
             catch (Exception ex)
             {
                 Check(false, "切换测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
+
+            Console.WriteLine("== 23c. 托盘右键菜单文案跟随可见状态 =");
+            Check(Tray.ShowHideLabel(true) == "隐藏窗口", "窗口可见时菜单显示「隐藏窗口」");
+            Check(Tray.ShowHideLabel(false) == "显示窗口", "窗口已隐藏时菜单显示「显示窗口」");
+            Check(Tray.ShowHideLabel(true) != "显示 / 隐藏", "不再使用含糊的「显示 / 隐藏」文案");
 
             Console.WriteLine("== 23b. 列表区域不会抢键盘焦点（Ctrl+T 虚线框）=");
             try

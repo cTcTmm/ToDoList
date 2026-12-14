@@ -976,10 +976,11 @@ namespace FocusTodo
         void SetupTray()
         {
             _tray.Show("待办清单", _store.Settings.Topmost);
-            // 左键 = 显示/隐藏切换。去重（300ms）和强制置前都在 Tray/ToggleWindowVisibility 里处理，
-            // 所以不会出现"点了没反应"或"点了又藏起来"
-            _tray.ShowRequested += delegate { Dispatcher.BeginInvoke(new Action(ToggleWindowVisibility)); };
+            // 左键 = 只显示（不切换）：连点不会把窗口又收起来，也不会出现"点了没反应"的错觉
+            _tray.ShowRequested += delegate { Dispatcher.BeginInvoke(new Action(ShowFromTray)); };
+            // 隐藏走右键菜单；全局快捷键是独立的显示/隐藏切换
             _tray.ToggleRequested += delegate { Dispatcher.BeginInvoke(new Action(ToggleWindowVisibility)); };
+            _tray.IsMainVisible = delegate { return IsVisible; };
             _tray.ToggleTopmostRequested += delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate { SetTopmost(!_store.Settings.Topmost); }));

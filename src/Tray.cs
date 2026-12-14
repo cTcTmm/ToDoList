@@ -72,6 +72,9 @@ namespace FocusTodo
         public event Action ExitRequested;
         public event Action ToggleTopmostRequested;
 
+        /// <summary>主窗口当前是否可见（右键菜单用它决定显示"隐藏窗口"还是"显示窗口"）。</summary>
+        public Func<bool> IsMainVisible;
+
         /// <summary>图标是否真的注册到托盘了。</summary>
         public bool Available { get { return _added; } }
 
@@ -209,8 +212,11 @@ namespace FocusTodo
             ContextMenu menu = new ContextMenu();
             menu.FontFamily = Theme.FontMain;
 
+            // 左键固定是"显示"，所以菜单里这一项就负责另一半：隐藏。
+            // 窗口已经藏起来时给"显示窗口"，避免出现"隐藏窗口"却本来就看不见的矛盾文案。
+            bool visible = IsMainVisible == null || IsMainVisible();
             MenuItem show = new MenuItem();
-            show.Header = "显示 / 隐藏";
+            show.Header = ShowHideLabel(visible);
             show.Click += delegate { Raise(ToggleRequested); };
             menu.Items.Add(show);
 
@@ -228,6 +234,12 @@ namespace FocusTodo
 
             _menu = menu;
             return menu;
+        }
+
+        /// <summary>右键菜单里那一项的文案：看得见就说"隐藏"，看不见就说"显示"。</summary>
+        public static string ShowHideLabel(bool windowVisible)
+        {
+            return windowVisible ? "隐藏窗口" : "显示窗口";
         }
 
         void Raise(Action a)
