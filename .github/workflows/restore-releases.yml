@@ -57,16 +57,18 @@ jobs:
             if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
             Copy-Item 'bin\待办清单.exe' $stage
-            if (Test-Path 'README.md') { Copy-Item 'README.md' (Join-Path $stage '使用说明.md') }
+            # 文档在 docs\ 下；老 tag 上还在根目录，两种都认
+            $readme = if (Test-Path 'docs\README.md') { 'docs\README.md' } elseif (Test-Path 'README.md') { 'README.md' } else { $null }
+            if ($readme) { Copy-Item $readme (Join-Path $stage '使用说明.md') }
 
             $zip = "FocusTodo-$t.zip"
             if (Test-Path $zip) { Remove-Item $zip -Force }
             Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
             Write-Host ("包: " + $zip + "  " + (Get-Item $zip).Length + " 字节")
 
-            $notes = "RELEASE-$t.md"
+            $notes = if (Test-Path "docs\RELEASE-$t.md") { "docs\RELEASE-$t.md" } elseif (Test-Path "RELEASE-$t.md") { "RELEASE-$t.md" } else { $null }
             $result = ''
-            if (Test-Path $notes) {
+            if ($notes) {
               $result = (gh release create $t $zip --title "待办清单 $t" --notes-file $notes 2>&1 | Out-String)
             } else {
               $result = (gh release create $t $zip --title "待办清单 $t" --generate-notes 2>&1 | Out-String)
