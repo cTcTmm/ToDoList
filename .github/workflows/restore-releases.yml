@@ -1,0 +1,74 @@
+name: Restore releases
+
+# 手动触发：把"有 tag 但没有 Release"的版本全部补发出来。
+# 用途：Release 被删掉、或当初发布失败时，点一下就能补齐。
+# 幂等：已经有 Release 的 tag 会被跳过，随便点多少次都安全。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  restore:
+    runs-on: windows-latest
+    steps:
+      - name: 取出代码与全部 tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 找出缺 Release 的 tag
+        id: find
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $missing = @()
+          $all = git tag --list 'v*' --sort=v:refname
+          foreach ($t in $all) {
+            gh release view $t --json tagName 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { $missing += $t }
+          }
+          Write-Host "全部 tag: $($all -join ', ')"
+          if ($missing.Count -eq 0) {
+            Write-Host "没有缺失的 Release，什么都不用做"
+            "tags=" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "缺 Release: $($missing -join ', ')"
+            "tags=$($missing -join ',')" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 逐个编译并发布
+        if: steps.find.outputs.tags != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tags = "${{ steps.find.outputs.tags }}".Split(',') | Where-Object { $_ }
+          foreach ($t in $tags) {
+            Write-Host "==================== $t ===================="
+            git checkout --force $t
+            if ($LASTEXITCODE -ne 0) { throw "切换到 $t 失败" }
+
+            .\build.ps1 -Target app
+
+            $stage = 'pkg'
+            if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item 'bin\待办清单.exe' $stage
+            if (Test-Path 'README.md') { Copy-Item 'README.md' (Join-Path $stage '使用说明.md') }
+
+            $zip = "FocusTodo-$t.zip"
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+            Write-Host "包: $zip  $((Get-Item $zip).Length) 字节"
+
+            $notes = "RELEASE-$t.md"
+            if (Test-Path $notes) {
+              gh release create $t $zip --title "待办清单 $t" --notes-file $notes
+            } else {
+              gh release create $t $zip --title "待办清单 $t" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "发布 $t 失败" }
+            Write-Host "$t 发布完成"
+          }
