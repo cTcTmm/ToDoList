@@ -918,6 +918,17 @@ namespace FocusTodo
 
             // 管理员权限下 Activate() 常常抢不到前台，用 AttachThreadInput 强行置前
             ForegroundHelper.Take(this);
+
+            // 焦点给窗口本身，不要落到某个控件上（否则会画出虚线焦点框）
+            try
+            {
+                if (Keyboard.FocusedElement is FrameworkElement)
+                {
+                    FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
+                    if (!(fe is TextBox)) Focus();
+                }
+            }
+            catch { }
         }
 
         // ---------- 常驻小球（托盘不可用时的兜底） ----------
@@ -965,8 +976,9 @@ namespace FocusTodo
         void SetupTray()
         {
             _tray.Show("待办清单", _store.Settings.Topmost);
-            // 左键：只负责"显示并置前"，永远不隐藏 —— 这样连点两下也不会又藏起来
-            _tray.ShowRequested += delegate { Dispatcher.BeginInvoke(new Action(ShowFromTray)); };
+            // 左键 = 显示/隐藏切换。去重（300ms）和强制置前都在 Tray/ToggleWindowVisibility 里处理，
+            // 所以不会出现"点了没反应"或"点了又藏起来"
+            _tray.ShowRequested += delegate { Dispatcher.BeginInvoke(new Action(ToggleWindowVisibility)); };
             _tray.ToggleRequested += delegate { Dispatcher.BeginInvoke(new Action(ToggleWindowVisibility)); };
             _tray.ToggleTopmostRequested += delegate
             {
@@ -1427,9 +1439,18 @@ namespace FocusTodo
         }
 
         /// <summary>全局快捷键：显示 / 隐藏。</summary>
+        /// <summary>自测用：直接走一次显示/隐藏切换。</summary>
+        public void ToggleForTest()
+        {
+            ToggleWindowVisibility();
+        }
+
         void ToggleWindowVisibility()
         {
-            if (IsVisible && WindowState != WindowState.Minimized && IsActive)
+            // 只看"是不是显示着"，不看是不是当前活动窗口。
+            // 之前多加了 IsActive 判断：窗口在后台时第一次按键只会把它激活，
+            // 得按第二次才隐藏 —— 就是"没选中软件时要摁两次"的原因。
+            if (IsVisible && WindowState != WindowState.Minimized)
             {
                 // 托盘可用就缩到托盘，不可用就缩成小球，别让它藏得没影
                 if (_tray.Available)

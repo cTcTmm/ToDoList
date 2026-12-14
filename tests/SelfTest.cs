@@ -519,29 +519,68 @@ namespace FocusTodo
                 Check(false, "小球测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
 
-            Console.WriteLine("== 23. 托盘左键唤回（不切换）=");
+            Console.WriteLine("== 23. 显示/隐藏切换（托盘左键与全局快捷键）=");
             try
             {
                 TestHost th2 = new TestHost();
                 Store tst = new Store();
-                tst.Tasks.Add(Make("唤回测试", 1, 1000));
+                tst.Tasks.Add(Make("切换测试", 1, 1000));
                 MainWindow tw = new MainWindow(tst);
 
                 tw.Show();
-                tw.Hide();
-                Check(!tw.IsVisible, "先藏起来（模拟缩到托盘）");
+                Check(tw.IsVisible, "先显示出来");
 
-                tw.ShowFromTray();
-                Check(tw.IsVisible, "左键唤回：窗口出来了");
+                // 关键回归：窗口在后台（不是活动窗口）时，一次切换就应该隐藏。
+                // 之前多判了 IsActive，导致第一次只把窗口激活、第二次才隐藏 —— "要摁两次"。
+                tw.ToggleForTest();
+                Check(!tw.IsVisible, "窗口在后台时，切换一次就隐藏（不需要摁两次）");
 
-                // 关键：再点一次不能又把它藏起来（之前就是 toggle 导致看起来没反应）
+                tw.ToggleForTest();
+                Check(tw.IsVisible, "再切换一次，窗口回来");
+
+                tw.ToggleForTest();
+                Check(!tw.IsVisible, "第三次切换又隐藏（来回都灵）");
+
+                // ShowFromTray 只负责显示，不做切换（供托盘不可用等场景调用）
                 tw.ShowFromTray();
-                Check(tw.IsVisible, "再点一次仍然可见（左键只显示，不切换）");
+                Check(tw.IsVisible, "ShowFromTray 只显示");
+                tw.ShowFromTray();
+                Check(tw.IsVisible, "重复调用 ShowFromTray 不会又藏起来");
                 tw.Close();
             }
             catch (Exception ex)
             {
-                Check(false, "唤回测试异常: " + ex.GetType().Name + " " + ex.Message);
+                Check(false, "切换测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+
+            Console.WriteLine("== 23b. 列表区域不会抢键盘焦点（Ctrl+T 虚线框）=");
+            try
+            {
+                TestHost h3 = new TestHost();
+                h3.Data.Todo.Add(Make("焦点测试", 1, 1000));
+                UiBuilder b3 = new UiBuilder(h3);
+                System.Windows.Controls.Border root3 = b3.Build(Theme.Create(true), 420, 680);
+                root3.Measure(new Size(420, 680));
+                root3.Arrange(new Rect(0, 0, 420, 680));
+                root3.UpdateLayout();
+
+                int scrollViewers = 0;
+                bool anyFocusable = false;
+                foreach (DependencyObject d in Descendants(root3))
+                {
+                    System.Windows.Controls.ScrollViewer sv = d as System.Windows.Controls.ScrollViewer;
+                    if (sv != null)
+                    {
+                        scrollViewers++;
+                        if (sv.Focusable) anyFocusable = true;
+                    }
+                }
+                Check(scrollViewers > 0, "找得到列表的 ScrollViewer");
+                Check(!anyFocusable, "ScrollViewer 不可聚焦 —— 窗口激活时不会再画出虚线焦点框");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "焦点测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
 
             Console.WriteLine("== 24. 开机启动用最高权限（计划任务）=");

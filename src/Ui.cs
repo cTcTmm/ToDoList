@@ -474,6 +474,10 @@ namespace FocusTodo
             ScrollViewer sv = new ScrollViewer();
             sv.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
             sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            // 不让它抢键盘焦点：否则窗口被激活（比如按全局快捷键）时，
+            // WPF 会把焦点交给它并画一圈虚线焦点框，看起来像个莫名的虚线框
+            sv.Focusable = false;
+            sv.FocusVisualStyle = null;
             sv.Content = sp;
 
             // 底部渐隐：滚动时卡片不会硬生生被切掉
