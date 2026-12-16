@@ -262,6 +262,14 @@ namespace FocusTodo
     }
 
     /// <summary>开机自启：写 HKCU 的 Run 项。</summary>
+    /// <summary>启动项该做什么（由「用户意图」和「系统现状」推出）。</summary>
+    public enum AutostartAction
+    {
+        None,     // 不用动
+        Create,   // 确保/刷新计划任务
+        Adopt     // 系统里有但设置是关 → 认下来
+    }
+
     public static class Startup
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -368,6 +376,16 @@ namespace FocusTodo
         }
 
         // ---------- 对外 ----------
+
+        /// <summary>自测用：开机启动缺的应该是从「意图」推出的动作。</summary>
+        public static AutostartAction Plan(bool intent, bool exists)
+        {
+            // 用户开着自启 → 确保任务存在（缺了就补，路径不对就刷新）
+            if (intent) return AutostartAction.Create;
+            // 用户关着但系统真有 → 认下来（避免"开关显示关、实际开机却会启动"的矛盾）
+            if (exists) return AutostartAction.Adopt;
+            return AutostartAction.None;
+        }
 
         public static bool IsEnabled()
         {

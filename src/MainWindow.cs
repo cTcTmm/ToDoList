@@ -38,6 +38,9 @@ namespace FocusTodo
         DispatcherTimer _toastTimer;
         DispatcherTimer _saveTimer;
         DispatcherTimer _confirmTimer;
+        DispatcherTimer _trayRetryTimer;
+        int _trayRetries;
+        string _autostartProblem;
 
         double _resizeStartH;
         double _resizeStartY;
@@ -56,16 +59,25 @@ namespace FocusTodo
             _state.Sort = _store.Settings.Sort;
             _state.Topmost = _store.Settings.Topmost;
 
-            // 以实际情况为准（程序可能被移动过）
+            // 开机启动：以"用户的意图"（Settings.Autostart）为准，系统里实际有没有只作为参考。
+            // 之前的写法是"以实际情况为准"——某个时刻查不到启动项就把开关悄悄改回 false 并存盘，
+            // 从此再也不会开机自启，也没有任何提示（重启后"托盘图标没了"就是这么来的）。
+            string autostartNote;
             bool realAutostart = Startup.IsEnabled();
-            if (realAutostart != _store.Settings.Autostart)
+            AutostartAction plan = Startup.Plan(_store.Settings.Autostart, realAutostart);
+            if (plan == AutostartAction.Create)
             {
-                _store.Settings.Autostart = realAutostart;
+                // 用户开着自启：确保任务存在，并把路径刷新成当前 exe（换了目录也能跟上）
+                Startup.Set(true, out autostartNote);
+                if (!Startup.IsEnabled())
+                {
+                    _autostartProblem = "开机启动没有设成功：" + (autostartNote ?? "系统不允许创建启动项/计划任务");
+                }
             }
-            if (realAutostart)
+            else if (plan == AutostartAction.Adopt)
             {
-                string refreshNote;
-                Startup.Set(true, out refreshNote);   // 刷新成当前路径
+                // 设置里是关的，但系统里确实有启动项（比如外部残留）→ 认下来，开关显示为开
+                _store.Settings.Autostart = true;
             }
 
             WindowStyle = WindowStyle.None;
@@ -986,7 +998,57 @@ namespace FocusTodo
                 Dispatcher.BeginInvoke(new Action(delegate { SetTopmost(!_store.Settings.Topmost); }));
             };
             _tray.ExitRequested += delegate { Dispatcher.BeginInvoke(new Action(ExitApp)); };
+
+            if (!_tray.Available) StartTrayRetry();
         }
+
+        /// <summary>
+        /// 开机自启时程序可能比资源管理器先就绪：那时托盘还没建好，
+        /// Shell_NotifyIcon 会被拒绝。之后 Explorer 会广播 TaskbarCreated，但
+        /// 我们以管理员权限运行（完整性级别更高），中完整性进程的广播会被
+        /// UIPI 拦掉、收不到——所以不能只靠广播，这里按 1.5 秒自己重试。
+        /// 最多试 80 次（约 2 分钟），成功就停并刷新界面。
+        /// </summary>
+        void StartTrayRetry()
+        {
+            if (_trayRetryTimer != null) return;
+            _trayRetries = 0;
+            _trayRetryTimer = new DispatcherTimer();
+            _trayRetryTimer.Interval = TimeSpan.FromMilliseconds(1500);
+            _trayRetryTimer.Tick += delegate
+            {
+                _trayRetries++;
+                _tray.ReShow();
+
+                if (_tray.Available)
+                {
+                    _trayRetryTimer.Stop();
+                    _trayRetryTimer = null;
+                    Rebuild();          // 设置面板里"当前不可用"的提示跟着消失
+                    Notify("托盘图标已就绪");
+                    return;
+                }
+
+                if (_trayRetries >= 80)
+                {
+                    _trayRetryTimer.Stop();
+                    _trayRetryTimer = null;
+                }
+            };
+            _trayRetryTimer.Start();
+        }
+
+        /// <summary>自测用：托盘不可用时是否在自动重试。</summary>
+        public bool TrayRetryActive
+        {
+            get { return _trayRetryTimer != null; }
+        }
+
+        /// <summary>自测用：托盘图标是否已注册成功。</summary>
+        public bool TrayRegistered { get { return _tray.Available; } }
+
+        /// <summary>自测用：重试的次数。</summary>
+        public int TrayRetryCount { get { return _trayRetries; } }
 
         /// <summary>托盘是否真的挂上了（给界面显示状态用）。</summary>
         public bool TrayAvailable { get { return _tray.Available; } }
@@ -1379,6 +1441,12 @@ namespace FocusTodo
 
         void ShowStorageNotices()
         {
+            if (_autostartProblem != null)
+            {
+                Notify(_autostartProblem);
+                _autostartProblem = null;
+                return;
+            }
             if (!_tray.Available && _store.Settings.CloseToTray)
             {
                 Notify(_tray.FailureText + "；关窗口会缩成屏幕角落的小圆点");

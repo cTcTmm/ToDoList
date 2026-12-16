@@ -71,7 +71,7 @@ Unblock-File .\待办清单.exe
 ```powershell
 .\build.ps1                 # 编译 exe + 自测 + 预览图
 .\build.ps1 -Target app     # 只编译 exe
-.\build.ps1 -Target test    # 只跑自测（235 条断言）
+.\build.ps1 -Target test    # 只跑自测（242 条断言）
 ```
 
 产物在 `bin\`：`待办清单.exe`。

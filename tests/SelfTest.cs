@@ -634,6 +634,42 @@ namespace FocusTodo
             }
             Check(hookOk, "低级鼠标钩子能成功安装（否则点桌面不会关闭菜单）");
 
+            Console.WriteLine("== 26. 开机启动：意图优先、不悄悄关掉 ==");
+            // 用户意图 + 系统实际状态 → 该做什么
+            Eq(Startup.Plan(true, true), AutostartAction.Create, "意图开且系统有 → 确保/刷新任务（路径换了也跟上）");
+            Eq(Startup.Plan(true, false), AutostartAction.Create, "意图开但任务不见了 → 补建（不再默默清成关）");
+            Eq(Startup.Plan(false, true), AutostartAction.Adopt, "意图关但系统有 → 认下来（开关显示为开）");
+            Eq(Startup.Plan(false, false), AutostartAction.None, "关且没有 → 什么都不做");
+
+            // 旧行为会把"意图开但查不到"变成关：这里验证新逻辑不会再做这种决定
+            Check(Startup.Plan(true, false) != AutostartAction.None,
+                "查不到启动项时不会把用户的意图丢掉");
+
+            Console.WriteLine("== 27. 开机自启时托盘未就绪：自动重试 ==");
+            try
+            {
+                TestHost rh = new TestHost();
+                Store rst = new Store();
+                rst.Tasks.Add(Make("重试测试", 1, 1000));
+                MainWindow rw = new MainWindow(rst);
+
+                // 这台测试机（普通权限）托盘必然不可用，正好验证"失败后起重试"
+                if (!rw.TrayRegistered)
+                {
+                    Check(rw.TrayRetryActive, "托盘注册失败后自动重试已启动（不依赖会被告 UIPI 拦掉的广播）");
+                    Check(rw.TrayRetryCount == 0, "刚启动还没到第一次重试");
+                }
+                else
+                {
+                    Check(!rw.TrayRetryActive, "托盘已注册成功时不需要重试");
+                }
+                rw.Close();
+            }
+            catch (Exception ex)
+            {
+                Check(false, "重试测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+
             Console.WriteLine();
             Console.WriteLine("RESULT  pass=" + _pass + "  fail=" + _fail);
         }
