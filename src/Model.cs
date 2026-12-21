@@ -139,6 +139,28 @@ namespace FocusTodo
         /// <summary>重复规则：""/"daily"/"weekly"。完成时会自动生成下一次。</summary>
         public string Repeat = "";
 
+        /// <summary>
+        /// 重复事项的"系列"标识：第一次设为重复（或旧数据的重复事项第一次完成）时分配，
+        /// 之后每次自动排出的下一次都沿用同一个值。已完成页按它把同一个重复事项的历次完成归成一组，
+        /// 只展示最近完成的一次。普通一次性事项为空；旧存档里没有这个字段的重复事项也为空。
+        /// </summary>
+        public string SeriesId = "";
+
+        /// <summary>
+        /// 已完成页的分组键：同一个重复事项的历次完成得到同一个键；
+        /// 不属于重复事项（普通一次性待办）返回 null，表示每次都单独显示。
+        /// 旧存档没有 SeriesId 时退回按"重复规则 + 标题"归组，升级后历史记录也能立即合并显示。
+        /// </summary>
+        public string RepeatSeriesKey
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(SeriesId)) return "series:" + SeriesId;
+                if (Repeats) return "legacy:" + Repeat + "\u001F" + Title;
+                return null;
+            }
+        }
+
         public bool Repeats { get { return Repeat == RepeatMode.Daily || Repeat == RepeatMode.Weekly; } }
 
         public string RepeatText
@@ -157,6 +179,7 @@ namespace FocusTodo
             n.Collapsed = false;
             n.Deadline = nextDeadline ?? "";
             n.Repeat = Repeat;
+            n.SeriesId = SeriesId;      // 下一次仍属于同一个重复系列
             for (int i = 0; i < Subs.Count; i++)
             {
                 SubTask s = new SubTask(Guid.NewGuid().ToString("N"), Subs[i].Title, false);
@@ -297,6 +320,9 @@ namespace FocusTodo
         public bool Topmost = true;
         public int DoneToday = 3;
 
+        /// <summary>已完成页里被收起的更早重复完成记录数（只影响显示，数据仍保留）。</summary>
+        public int HiddenDone;
+
         /// <summary>正在行内输入的状态。用对象引用而不是 id 字符串，避免 id 缺失时误判。</summary>
         public bool AddingTask;             // 正在新建待办
         public TaskItem EditingTitle;       // 正在改名的条目
@@ -352,24 +378,60 @@ namespace FocusTodo
         {
             Todo.Clear();
             Done.Clear();
+            HiddenDone = 0;
             int today = 0;
             DateTime now = DateTime.Now;
+
+            // 重复事项按系列归并：每个系列只挑完成时间最近的一条放进 Done（用于显示）。
+            // 更早的完成记录不删除、不改动，仍然留在数据里；最近一条被恢复或删除后会自动补位显示。
+            Dictionary<string, TaskItem> latest = new Dictionary<string, TaskItem>();
             for (int i = 0; i < all.Count; i++)
             {
                 TaskItem t = all[i];
-                if (t.Completed)
+                if (!t.Completed) continue;
+                string key = t.RepeatSeriesKey;
+                if (key == null) continue;
+                TaskItem cur;
+                if (!latest.TryGetValue(key, out cur) || LatestStamp(t) >= LatestStamp(cur))
+                    latest[key] = t;
+            }
+
+            for (int i = 0; i < all.Count; i++)
+            {
+                TaskItem t = all[i];
+                if (!t.Completed)
                 {
-                    Done.Add(t);
-                    if (t.CompletedAt.HasValue)
-                    {
-                        DateTime dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                            .AddMilliseconds(t.CompletedAt.Value).ToLocalTime();
-                        if (dt.Date == now.Date) today++;
-                    }
+                    Todo.Add(t);
+                    continue;
                 }
-                else Todo.Add(t);
+
+                string key = t.RepeatSeriesKey;
+                TaskItem picked;
+                if (key != null && latest.TryGetValue(key, out picked) && picked != t)
+                {
+                    // 同一重复系列里更早的完成：已完成页不展示，但记录还在、今日完成次数照算
+                    HiddenDone++;
+                    if (CompletedToday(t, now)) today++;
+                    continue;
+                }
+
+                Done.Add(t);
+                if (CompletedToday(t, now)) today++;
             }
             DoneToday = today;
+        }
+
+        static long LatestStamp(TaskItem t)
+        {
+            return t.CompletedAt.HasValue ? t.CompletedAt.Value : 0L;
+        }
+
+        static bool CompletedToday(TaskItem t, DateTime now)
+        {
+            if (!t.CompletedAt.HasValue) return false;
+            DateTime dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                .AddMilliseconds(t.CompletedAt.Value).ToLocalTime();
+            return dt.Date == now.Date;
         }
 
         public List<TaskItem> SortedTodo()

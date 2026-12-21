@@ -244,6 +244,7 @@ namespace FocusTodo
             t.Collapsed = ToBool(d, "collapsed", false);
             t.Deadline = ToStr(d, "deadline", "");
             t.Repeat = RepeatMode.Normalize(ToStr(d, "repeat", ""));
+            t.SeriesId = ToStr(d, "seriesId", "");
             t.Completed = ToBool(d, "completed", false);
 
             object ca;
@@ -347,6 +348,7 @@ namespace FocusTodo
                 d["collapsed"] = t.Collapsed;
                 d["deadline"] = string.IsNullOrEmpty(t.Deadline) ? null : t.Deadline;
                 d["repeat"] = string.IsNullOrEmpty(t.Repeat) ? null : t.Repeat;
+                d["seriesId"] = string.IsNullOrEmpty(t.SeriesId) ? null : t.SeriesId;
                 d["completed"] = t.Completed;
                 d["completedAt"] = t.CompletedAt.HasValue ? (object)t.CompletedAt.Value : null;
 

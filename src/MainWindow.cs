@@ -419,6 +419,7 @@ namespace FocusTodo
                 TaskItem next = null;
                 if (t.Repeats)
                 {
+                    EnsureRepeatSeries(t);
                     DateTime when = RepeatMode.Next(t.DeadlineDate, t.Repeat);
                     next = t.CloneNext(when.ToString("yyyy-MM-dd"));
                 }
@@ -1195,10 +1196,38 @@ namespace FocusTodo
 
         public void SetRepeat(TaskItem t, string mode)
         {
-            t.Repeat = RepeatMode.Normalize(mode);
+            string normalized = RepeatMode.Normalize(mode);
+            if (normalized != RepeatMode.None && string.IsNullOrEmpty(t.SeriesId))
+            {
+                // 老数据里已经是重复事项的：先按旧的"规则 + 标题"把同系列记录一起迁过来；
+                // 新开启重复的：直接分一个新的系列标识（同名的新任务互不合并）
+                if (t.Repeats) EnsureRepeatSeries(t);
+                else t.SeriesId = Guid.NewGuid().ToString("N");
+            }
+            t.Repeat = normalized;
             ScheduleSave();
             Rebuild();
             Notify(t.Repeats ? ("重复：" + RepeatMode.Name(t.Repeat) + "（完成后自动排下一次）") : "已取消重复");
+        }
+
+        /// <summary>
+        /// 给还没有系列标识的重复事项补一个；旧存档里"同重复规则 + 同标题"的重复事项
+        /// （含更早的已完成记录）视为同一个系列，一起迁到新标识上。
+        /// 调用时 t.Repeat 必须是它原来的重复规则（SetRepeat 要在改规则之前调用）。
+        /// </summary>
+        void EnsureRepeatSeries(TaskItem t)
+        {
+            if (!t.Repeats || !string.IsNullOrEmpty(t.SeriesId)) return;
+            string sid = Guid.NewGuid().ToString("N");
+            for (int i = 0; i < _store.Tasks.Count; i++)
+            {
+                TaskItem o = _store.Tasks[i];
+                if (string.IsNullOrEmpty(o.SeriesId) && o.Repeats &&
+                    o.Repeat == t.Repeat && o.Title == t.Title)
+                    o.SeriesId = sid;
+            }
+            // t 可能还没在 _store.Tasks 里（例如刚导入或自测直接构造）：保证它自己也拿到
+            if (string.IsNullOrEmpty(t.SeriesId)) t.SeriesId = sid;
         }
 
         // ---------- 拖动窗口 ----------

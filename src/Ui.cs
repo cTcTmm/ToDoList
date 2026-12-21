@@ -362,8 +362,12 @@ namespace FocusTodo
             }
             else
             {
-                TextBlock left = T("按完成时间 · 最近在前", 10.5, th.TextTertiary);
+                string doneHint = "按完成时间 · 最近在前";
+                if (S.HiddenDone > 0) doneHint += " · 重复事项只显示最近一次";
+                TextBlock left = T(doneHint, 10.5, th.TextTertiary);
                 left.VerticalAlignment = VerticalAlignment.Center;
+                if (S.HiddenDone > 0)
+                    left.ToolTip = "重复事项更早的 " + S.HiddenDone.ToString() + " 条完成记录已收起（并未删除；恢复或删除最近一条后会显示上一条）";
                 Grid.SetColumn(left, 0);
                 g.Children.Add(left);
             }

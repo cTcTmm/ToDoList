@@ -172,6 +172,7 @@ namespace FocusTodo
             Eq(compat.Tasks.Count, 1, "缺字段用默认值，空标题被丢弃");
             Eq(compat.Tasks[0].Importance, 1, "缺重要度时按 1 级");
             Eq(compat.Tasks[0].CreatedAt > 0, true, "缺创建时间时补当前时间");
+            Eq(compat.Tasks[0].SeriesId, "", "旧存档缺 seriesId 时为空（走兼容分组）");
 
             Console.WriteLine("== 9. 双击改名（走真实窗口逻辑） ==");
             Store.DirOverride = Path.Combine(dir, "rename");
@@ -409,6 +410,117 @@ namespace FocusTodo
             Eq(nextSubs.Subs.Count, 2, "子项数量复制过来");
             Eq(nextSubs.Subs[0].Done, false, "下一次的子项重置为未完成");
             Eq(nextSubs.Deadline, "2026-06-01", "下一次用新的截止日期");
+
+            TaskItem seriesSrc = Make("带系列的重复", 1, 1000);
+            seriesSrc.Repeat = RepeatMode.Weekly;
+            seriesSrc.SeriesId = "series-copy";
+            TaskItem seriesNext = seriesSrc.CloneNext("2026-06-08");
+            Eq(seriesNext.SeriesId, "series-copy", "下一次沿用同一个系列标识");
+            Eq(Make("一次性", 1, 1000).RepeatSeriesKey, null, "非重复事项不参与系列归并");
+
+            Console.WriteLine("== 18b. 已完成页：重复事项只显示最近一次 ==");
+            long tNow = TaskItem.Now();
+            long tDay = 24L * 60L * 60L * 1000L;
+
+            TaskItem r1 = Make("每天背单词", 2, 1000);
+            r1.Repeat = RepeatMode.Daily; r1.SeriesId = "series-words";
+            r1.MarkCompleted(tNow - 2 * tDay);
+            TaskItem r2 = Make("每天背单词", 2, 2000);
+            r2.Repeat = RepeatMode.Daily; r2.SeriesId = "series-words";
+            r2.MarkCompleted(tNow - tDay);
+            TaskItem r3 = Make("每天背单词", 2, 3000);
+            r3.Repeat = RepeatMode.Daily; r3.SeriesId = "series-words";
+            r3.MarkCompleted(tNow);
+            TaskItem rActive = Make("每天背单词", 2, 4000);
+            rActive.Repeat = RepeatMode.Daily; rActive.SeriesId = "series-words";
+            List<TaskItem> seriesAll = new List<TaskItem>();
+            seriesAll.Add(r1); seriesAll.Add(r3); seriesAll.Add(r2); seriesAll.Add(rActive);
+            AppState stRep = new AppState();
+            stRep.FromTasks(seriesAll);
+            Eq(stRep.Done.Count, 1, "同一重复事项完成 3 次：已完成页只显示 1 条");
+            Check(stRep.Done[0] == r3, "显示的是完成时间最近的一次（与数据存放顺序无关）");
+            Eq(stRep.HiddenDone, 2, "更早的 2 条完成记录只是收起");
+            Eq(seriesAll.Count, 4, "更早的完成记录没有被删除");
+            Check(r1.Completed && r2.Completed && r3.Completed, "被收起的记录完成状态不变");
+            Eq(stRep.Todo.Count, 1, "未完成的下一次只留在待办页");
+            Check(stRep.Todo[0] == rActive, "待办页里是还没完成的下一次");
+            Eq(stRep.DoneToday, 1, "今日完成按实际完成次数统计");
+
+            // 下一次也完成后：已完成页换成新完成的这条，旧的那条退到隐藏
+            rActive.MarkCompleted(tNow + 1L);
+            stRep.FromTasks(seriesAll);
+            Eq(stRep.Done.Count, 1, "再完成一次后仍只显示 1 条");
+            Check(stRep.Done[0] == rActive, "显示换成最新完成的这一次");
+            Eq(stRep.HiddenDone, 3, "之前完成的 3 条都还在，只是不显示");
+            Eq(stRep.DoneToday, 2, "同一天完成两次：今日完成仍按实际完成次数统计");
+
+            // 不属于重复事项的同名条目：不受影响，每条都显示
+            TaskItem o1 = Make("交周报", 1, 5000); o1.MarkCompleted(tNow - 2000);
+            TaskItem o2 = Make("交周报", 1, 6000); o2.MarkCompleted(tNow - 1000);
+            TaskItem o3 = Make("交周报", 1, 7000);
+            List<TaskItem> onceAll = new List<TaskItem>();
+            onceAll.Add(o1); onceAll.Add(o2); onceAll.Add(o3);
+            AppState stOnce = new AppState();
+            stOnce.FromTasks(onceAll);
+            Eq(stOnce.Done.Count, 2, "普通一次性事项同名也各自显示，不合并");
+            Eq(stOnce.HiddenDone, 0, "普通事项不产生隐藏记录");
+
+            // 两个独立的重复事项即使标题相同，也不互相合并
+            TaskItem h1 = Make("喝水", 1, 1000);
+            h1.Repeat = RepeatMode.Daily; h1.SeriesId = "series-habit-a"; h1.MarkCompleted(tNow - 1000);
+            TaskItem h2 = Make("喝水", 1, 2000);
+            h2.Repeat = RepeatMode.Daily; h2.SeriesId = "series-habit-b"; h2.MarkCompleted(tNow);
+            List<TaskItem> sameTitle = new List<TaskItem>();
+            sameTitle.Add(h1); sameTitle.Add(h2);
+            AppState stSame = new AppState();
+            stSame.FromTasks(sameTitle);
+            Eq(stSame.Done.Count, 2, "同名但系列标识不同的重复事项各自显示最近一次");
+            Eq(stSame.HiddenDone, 0, "不同系列之间不隐藏");
+
+            // 旧存档没有 seriesId：按 重复规则 + 标题 兼容归组
+            TaskItem l1 = Make("吃维生素", 1, 1000); l1.Repeat = RepeatMode.Daily; l1.MarkCompleted(tNow - 2 * tDay);
+            TaskItem l2 = Make("吃维生素", 1, 2000); l2.Repeat = RepeatMode.Daily; l2.MarkCompleted(tNow - tDay);
+            TaskItem l3 = Make("吃维生素", 1, 3000); l3.Repeat = RepeatMode.Daily;
+            TaskItem lw = Make("吃维生素", 1, 2500); lw.Repeat = RepeatMode.Weekly; lw.MarkCompleted(tNow - 12L * 60L * 60L * 1000L);
+            List<TaskItem> legacy = new List<TaskItem>();
+            legacy.Add(l1); legacy.Add(l2); legacy.Add(l3); legacy.Add(lw);
+            AppState stLegacy = new AppState();
+            stLegacy.FromTasks(legacy);
+            Eq(stLegacy.Done.Count, 2, "旧数据无系列标识：每天的合成一条，每周的是另一组");
+            Check(stLegacy.Done.Contains(l2) && stLegacy.Done.Contains(lw), "旧数据每组显示最近完成的一次");
+            Eq(stLegacy.HiddenDone, 1, "旧数据里更早的那次被收起");
+            Eq(stLegacy.Todo.Count, 1, "旧数据里未完成的下一次还在待办页");
+
+            // 最近一条被恢复后：上一条（仍是已完成）自动成为最近完成并显示
+            rActive.Uncomplete();
+            AppState stRestored = new AppState();
+            stRestored.FromTasks(seriesAll);
+            Eq(stRestored.Done.Count, 1, "最近一条恢复后，上一条最近完成的记录自动补位");
+            Check(stRestored.Done[0] == r3, "补位显示的是更早一次完成记录");
+            Eq(stRestored.HiddenDone, 2, "其余更早的仍收起");
+            Eq(seriesAll.Count, 4, "恢复不改动、不删除任何历史记录");
+
+            // 存盘往返：系列标识持久化，重新载入后仍按系列归并
+            string seriesDir = Path.Combine(dir, "series");
+            Store.DirOverride = seriesDir;
+            Store sRep = new Store();
+            TaskItem sr1 = Make("存盘系列", 1, 1000); sr1.Repeat = RepeatMode.Weekly; sr1.SeriesId = "series-saved"; sr1.MarkCompleted(tNow - 1000);
+            TaskItem sr2 = Make("存盘系列", 1, 2000); sr2.Repeat = RepeatMode.Weekly; sr2.SeriesId = "series-saved"; sr2.MarkCompleted(tNow);
+            TaskItem sr3 = Make("存盘系列", 1, 3000); sr3.Repeat = RepeatMode.Weekly; sr3.SeriesId = "series-saved";
+            sRep.Tasks.Add(sr1); sRep.Tasks.Add(sr2); sRep.Tasks.Add(sr3);
+            sRep.Save();
+            Store sRepBack = new Store();
+            sRepBack.Load();
+            Eq(sRepBack.Tasks.Count, 3, "系列存盘：三条记录都在");
+            Eq(sRepBack.Tasks[0].SeriesId, "series-saved", "系列标识存盘还原(已完成)");
+            Eq(sRepBack.Tasks[2].SeriesId, "series-saved", "系列标识存盘还原(待办)");
+            AppState stRepBack = new AppState();
+            stRepBack.FromTasks(sRepBack.Tasks);
+            Eq(stRepBack.Done.Count, 1, "重新载入后已完成页仍只显示最近一次");
+            Eq(stRepBack.Done[0].Id, sr2.Id, "重新载入后显示的是最近完成的那条");
+
+            DoneViewTests();
+            RepeatWindowTests(dir);
 
             Console.WriteLine("== 19. 导出 / 导入往返 ==");
             TaskItem e1 = Make("带逗号,和引号\"的标题", 4, 1000, true);
@@ -830,6 +942,194 @@ namespace FocusTodo
                 DependencyObject child = VisualTreeHelper.GetChild(root, i);
                 yield return child;
                 foreach (DependencyObject d in Descendants(child)) yield return d;
+            }
+        }
+
+        /// <summary>已完成页实际渲染出来的卡片：重复事项更早的完成记录不应画到界面上。</summary>
+        static void DoneViewTests()
+        {
+            try
+            {
+                TestHost h = new TestHost();
+                long now = TaskItem.Now();
+                TaskItem oldA = Make("每天背单词", 2, 1000);
+                oldA.Repeat = RepeatMode.Daily; oldA.SeriesId = "view-words"; oldA.MarkCompleted(now - 2000);
+                TaskItem newA = Make("每天背单词", 2, 2000);
+                newA.Repeat = RepeatMode.Daily; newA.SeriesId = "view-words"; newA.MarkCompleted(now);
+                TaskItem plain = Make("只做一次的事", 1, 3000);
+                plain.MarkCompleted(now - 1000);
+                List<TaskItem> all = new List<TaskItem>();
+                all.Add(oldA); all.Add(newA); all.Add(plain);
+                h.Data.FromTasks(all);
+                h.Data.Tab = "done";
+
+                UiBuilder b = new UiBuilder(h);
+                System.Windows.Controls.Border root = b.Build(Theme.Create(true), 420, 680);
+                root.Measure(new Size(420, 680));
+                root.Arrange(new Rect(0, 0, 420, 680));
+                root.UpdateLayout();
+
+                int restoreBtns = 0;
+                int repeatTitleSeen = 0;
+                int plainSeen = 0;
+                string hint = null;
+                foreach (DependencyObject d in Descendants(root))
+                {
+                    System.Windows.Controls.TextBlock tb = d as System.Windows.Controls.TextBlock;
+                    if (tb == null) continue;
+                    if (tb.Text == "恢复") restoreBtns++;
+                    if (tb.Text == "每天背单词") repeatTitleSeen++;
+                    if (tb.Text == "只做一次的事") plainSeen++;
+                    if (tb.Text != null && tb.Text.StartsWith("按完成时间", StringComparison.Ordinal)) hint = tb.Text;
+                }
+                Eq(restoreBtns, 2, "已完成页实际渲染 2 张卡片（重复事项 1 张 + 普通事项 1 张）");
+                Eq(repeatTitleSeen, 1, "重复事项的标题在已完成页只出现 1 次");
+                Eq(plainSeen, 1, "普通一次性事项照常显示");
+                Check(hint != null && hint.Contains("重复事项只显示最近一次"), "有更早记录被收起时，已完成页提示只显示最近一次");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "已完成页渲染测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+        }
+
+        /// <summary>真实窗口逻辑：完成/再完成/重新载入/删除/恢复，以及旧数据的兼容迁移。</summary>
+        static void RepeatWindowTests(string dir)
+        {
+            Console.WriteLine("== 18c. 重复事项的完成/删除/恢复与旧数据迁移（真实窗口逻辑） ==");
+            Store.DirOverride = Path.Combine(dir, "repeat-window");
+            Directory.CreateDirectory(Store.DirOverride);
+            Store st = new Store();
+            st.Settings.CloseToTray = false;
+            TaskItem t = Make("每日复盘", 2, 1000);
+            st.Tasks.Add(t);
+            MainWindow w = new MainWindow(st);
+            try
+            {
+                w.SetRepeat(t, RepeatMode.Daily);
+                Check(!string.IsNullOrEmpty(t.SeriesId), "给待办开启重复时分配了系列标识");
+                Eq(t.Repeat, RepeatMode.Daily, "重复规则已设为每天");
+
+                w.ToggleComplete(t);
+                Eq(st.Tasks.Count, 2, "完成后自动排出下一次");
+                TaskItem n1 = st.Tasks[1];
+                Eq(n1.SeriesId, t.SeriesId, "自动排出的下一次沿用同一个系列标识");
+                Eq(w.State.Done.Count, 1, "第一次完成：已完成页显示 1 条");
+                Check(w.State.Done[0] == t, "显示的是刚完成的这条");
+                Eq(w.State.HiddenDone, 0, "此时没有被收起的记录");
+                Eq(w.State.Todo.Count, 1, "待办页只剩未完成的下一次");
+
+                w.ToggleComplete(n1);
+                Eq(st.Tasks.Count, 3, "第二次完成又排出下一次");
+                TaskItem n2 = st.Tasks[2];
+                Eq(n2.SeriesId, t.SeriesId, "系列标识沿用到最新一次");
+                Eq(w.State.Done.Count, 1, "同一个重复事项完成两次：已完成页仍只显示 1 条");
+                Check(w.State.Done[0] == n1, "已完成页换成最近完成的这一次");
+                Eq(w.State.HiddenDone, 1, "更早完成的那次被收起");
+                Check(st.Tasks.Contains(t) && t.Completed, "被收起的完成记录仍在存档数据里，没有删除");
+                Eq(st.Tasks.Count, 3, "数据里三条都在（1 条收起 + 1 条最近完成 + 1 条待办）");
+
+                // 存盘重开：系列标识与归并结果都能保持
+                st.Save();
+                Store back = new Store();
+                back.Load();
+                Eq(back.Tasks.Count, 3, "重新载入：三条记录都在");
+                Eq(back.Tasks[2].SeriesId, t.SeriesId, "重新载入：系列标识还在");
+                AppState stateBack = new AppState();
+                stateBack.FromTasks(back.Tasks);
+                Eq(stateBack.Done.Count, 1, "重新载入：已完成页仍只显示最近一次");
+                Eq(stateBack.Done[0].Id, n1.Id, "重新载入：显示的仍是最近完成的那次");
+
+                // 删除最近完成的这一条：上一条完成自动补位显示
+                w.DeleteDoneTask(n1);
+                Eq(st.Tasks.Count, 2, "删除只删掉选中的那一条完成记录");
+                Eq(w.State.Done.Count, 1, "删除最近完成后，上一条自动补位显示");
+                Check(w.State.Done[0] == t, "补位显示的是上一次完成的记录");
+                Eq(w.State.HiddenDone, 0, "没有更早的可隐藏记录了");
+                Eq(w.State.Todo.Count, 1, "待办页下一次不受影响");
+
+                // 恢复补位显示的这条：已完成页回到空，恢复的那条回待办
+                w.Restore(t);
+                Eq(w.State.Done.Count, 0, "恢复后已完成页没有这条重复事项的记录");
+                Eq(w.State.Todo.Count, 2, "恢复的那条回到待办页");
+                Check(!t.Completed && t.CompletedAt == null, "恢复后完成状态与完成时间清空");
+                Eq(t.Repeat, RepeatMode.Daily, "恢复后重复规则保留");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "重复事项窗口测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                w.ExitApp();
+            }
+
+            // 旧存档：没有 seriesId 的重复事项也按系列归并；完成时补上标识并带上历史
+            Store.DirOverride = Path.Combine(dir, "repeat-legacy");
+            Directory.CreateDirectory(Store.DirOverride);
+            Store legacyStore = new Store();
+            legacyStore.Settings.CloseToTray = false;
+            long lNow = TaskItem.Now();
+            TaskItem oldDone = Make("吃维生素", 2, 1000);
+            oldDone.Repeat = RepeatMode.Daily; oldDone.MarkCompleted(lNow - 24L * 3600L * 1000L);
+            TaskItem oldDone2 = Make("吃维生素", 2, 1500);
+            oldDone2.Repeat = RepeatMode.Daily; oldDone2.MarkCompleted(lNow - 2000L);
+            TaskItem oldActive = Make("吃维生素", 2, 2000);
+            oldActive.Repeat = RepeatMode.Daily;
+            legacyStore.Tasks.Add(oldDone); legacyStore.Tasks.Add(oldDone2); legacyStore.Tasks.Add(oldActive);
+            MainWindow lw = new MainWindow(legacyStore);
+            try
+            {
+                Eq(lw.State.Done.Count, 1, "旧存档的重复完成记录按系列兼容归并，只显示最近一次");
+                Check(lw.State.Done[0] == oldDone2, "旧存档显示的是最近完成的那次");
+                Eq(lw.State.HiddenDone, 1, "旧存档更早完成的那次被收起");
+
+                lw.ToggleComplete(oldActive);
+                Eq(legacyStore.Tasks.Count, 4, "旧存档的重复待办完成后照常排出下一次");
+                Check(!string.IsNullOrEmpty(oldActive.SeriesId), "在新版里第一次完成时给旧重复事项补上系列标识");
+                Eq(oldDone.SeriesId, oldActive.SeriesId, "更早的旧完成记录一起迁到同一系列");
+                Eq(oldDone2.SeriesId, oldActive.SeriesId, "其余旧完成记录也一起迁移");
+                Eq(legacyStore.Tasks[3].SeriesId, oldActive.SeriesId, "下一次沿用迁移后的系列标识");
+                Eq(lw.State.Done.Count, 1, "旧数据完成后已完成页仍只显示最近一次");
+                Check(lw.State.Done[0] == oldActive, "旧数据完成后显示最新完成的这条");
+                Eq(lw.State.HiddenDone, 2, "旧数据里另外两条完成记录被收起");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "旧数据迁移测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                lw.ExitApp();
+            }
+
+            // 两条同名的新重复事项：各自独立，不会因为标题相同被合并
+            Store.DirOverride = Path.Combine(dir, "repeat-twin");
+            Directory.CreateDirectory(Store.DirOverride);
+            Store twinStore = new Store();
+            twinStore.Settings.CloseToTray = false;
+            TaskItem ta = Make("喝水", 1, 1000);
+            TaskItem tb = Make("喝水", 1, 2000);
+            twinStore.Tasks.Add(ta); twinStore.Tasks.Add(tb);
+            MainWindow tw = new MainWindow(twinStore);
+            try
+            {
+                tw.SetRepeat(ta, RepeatMode.Daily);
+                tw.SetRepeat(tb, RepeatMode.Daily);
+                Check(!string.IsNullOrEmpty(ta.SeriesId) && !string.IsNullOrEmpty(tb.SeriesId), "两条同名新待办都分配了系列标识");
+                Check(ta.SeriesId != tb.SeriesId, "同名的新重复事项各自独立，不会互相归并");
+                tw.ToggleComplete(ta);
+                tw.ToggleComplete(tb);
+                Eq(tw.State.Done.Count, 2, "同名但独立的两个重复事项各显示最近一次，共 2 条");
+                Eq(tw.State.HiddenDone, 0, "独立系列之间不会互相隐藏");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "同名重复事项测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                tw.ExitApp();
             }
         }
 
