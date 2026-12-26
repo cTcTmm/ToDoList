@@ -1,4 +1,4 @@
-# 构建脚本：本机没有 .NET SDK、不能联网装包，直接用 Windows 自带的 .NET Framework 4.8 编译器。
+﻿# 构建脚本：本机没有 .NET SDK、不能联网装包，直接用 Windows 自带的 .NET Framework 4.8 编译器。
 # 环境约束：子进程必须用 Start-Process + 文件重定向（不能走管道），且读不到 ExitCode，
 #          因此成败靠 csc 的报错文本 + 产物文件判断。
 #

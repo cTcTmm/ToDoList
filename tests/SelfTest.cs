@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using System.IO;
 
 namespace FocusTodo
@@ -284,7 +288,7 @@ namespace FocusTodo
             Eq(back14.Tasks.Count, 1, "带截止日期的条目读回来");
             Eq(back14.Tasks[0].Deadline, "2026-01-31", "截止日期原样还原");
 
-            Console.WriteLine("== 15. 到期优先排序 ==");
+            Console.WriteLine("== 15. 截止日期优先排序 ==");
             TaskItem s20 = Make("重要的但没到期", 5, 1000);
             TaskItem s21 = Make("不重要但已逾期", 1, 2000);
             s21.Deadline = today.AddDays(-1).ToString("yyyy-MM-dd");
@@ -298,14 +302,65 @@ namespace FocusTodo
 
             st15.Sort = "time";
             List<TaskItem> r15 = st15.SortedTodo();
-            Eq(r15[0].Title, "不重要但已逾期", "按时间排序时，逾期的也排最前");
-            Eq(r15[2].Title, "重要的但没到期", "没到期的按原规则排在后面");
+            Eq(r15[0].Title, "不重要但已逾期", "按时间排序时，已逾期的仍在最前");
+            Eq(r15[1].Title, "今天到期", "按时间排序时，今天到期的排在没截止日期之前");
+            Eq(r15[2].Title, "重要的但没到期", "没有截止日期的排在后面");
 
             st15.Sort = "priority";
             List<TaskItem> r16 = st15.SortedTodo();
             Eq(r16[0].Title, "今天到期", "按重要度排序时，到期的组里重要度高的仍在前");
             Eq(r16[1].Title, "不重要但已逾期", "到期组里重要度低的排后面");
             Eq(r16[2].Title, "重要的但没到期", "没到期的排在最末（即使重要度最高）");
+
+            Console.WriteLine("== 15b. 时间排序：离到期越近越靠前，无截止按添加时间 ==");
+            TaskItem sortD1 = Make("五天后到期", 5, 100);
+            sortD1.Deadline = today.AddDays(5).ToString("yyyy-MM-dd");
+            TaskItem sortD2 = Make("后天到期-后添加", 2, 4000);
+            sortD2.Deadline = today.AddDays(2).ToString("yyyy-MM-dd");
+            TaskItem sortD3 = Make("后天到期-先添加", 1, 500);
+            sortD3.Deadline = sortD2.Deadline;
+            TaskItem sortD4 = Make("今天到期-后添加", 1, 3000);
+            sortD4.Deadline = today.ToString("yyyy-MM-dd");
+            TaskItem sortD5 = Make("今天到期-先添加", 4, 800);
+            sortD5.Deadline = sortD4.Deadline;
+            TaskItem sortD6 = Make("一天前已逾期", 1, 2000);
+            sortD6.Deadline = today.AddDays(-1).ToString("yyyy-MM-dd");
+            TaskItem sortNo1 = Make("无截止-后添加", 5, 2500);
+            TaskItem sortNo2 = Make("无截止-先添加", 3, 100);
+
+            List<TaskItem> sortMix = new List<TaskItem>();
+            sortMix.Add(sortNo1); sortMix.Add(sortD1); sortMix.Add(sortD4);
+            sortMix.Add(sortNo2); sortMix.Add(sortD2); sortMix.Add(sortD6);
+            sortMix.Add(sortD5); sortMix.Add(sortD3);
+            AppState stSortTime = new AppState();
+            stSortTime.FromTasks(sortMix);
+            stSortTime.Sort = "time";
+            List<TaskItem> sortByDeadline = stSortTime.SortedTodo();
+            Eq(sortByDeadline[0].Title, "一天前已逾期", "时间排序：已逾期的排最前");
+            Eq(sortByDeadline[1].Title, "今天到期-先添加", "时间排序：今天到期的排在更远日期之前，同一天先添加的在前");
+            Eq(sortByDeadline[2].Title, "今天到期-后添加", "时间排序：同一天到期后添加的在后");
+            Eq(sortByDeadline[3].Title, "后天到期-先添加", "时间排序：离到期更近的排在更远的前面，同一天先添加的在前");
+            Eq(sortByDeadline[4].Title, "后天到期-后添加", "时间排序：同一天到期后添加的在后(2)");
+            Eq(sortByDeadline[5].Title, "五天后到期", "时间排序：到期日最晚的在有截止日期的组里排最后");
+            Eq(sortByDeadline[6].Title, "无截止-先添加", "时间排序：没有截止日期的排在后面，先添加的在前（不受重要度影响）");
+            Eq(sortByDeadline[7].Title, "无截止-后添加", "时间排序：没有截止日期的按添加时间，后添加的在后");
+
+            Console.WriteLine("== 15c. 子项截止日期参与时间排序 ==");
+            TaskItem sortSubSoon = Make("未完成子项明天到期", 1, 9000, false);
+            sortSubSoon.Subs[0].Deadline = today.AddDays(1).ToString("yyyy-MM-dd");
+            TaskItem sortSubDone = Make("已完成子项截止不算", 5, 100, true);
+            sortSubDone.Subs[0].Deadline = today.AddDays(-10).ToString("yyyy-MM-dd");
+            TaskItem sortOwnLater = Make("自己三天后到期", 2, 300);
+            sortOwnLater.Deadline = today.AddDays(3).ToString("yyyy-MM-dd");
+            List<TaskItem> sortSubMix = new List<TaskItem>();
+            sortSubMix.Add(sortSubDone); sortSubMix.Add(sortOwnLater); sortSubMix.Add(sortSubSoon);
+            AppState stSortSub = new AppState();
+            stSortSub.FromTasks(sortSubMix);
+            stSortSub.Sort = "time";
+            List<TaskItem> sortSubByDeadline = stSortSub.SortedTodo();
+            Eq(sortSubByDeadline[0].Title, "未完成子项明天到期", "时间排序：父项没设截止日期时，未完成子项的最近截止日期也参与排序");
+            Eq(sortSubByDeadline[1].Title, "自己三天后到期", "时间排序：自己的截止日期排在更远的位置");
+            Eq(sortSubByDeadline[2].Title, "已完成子项截止不算", "时间排序：已完成的子项截止日期不算，按无截止日期排后面");
 
             List<SubTask> subs15 = new List<SubTask>();
             subs15.Add(new SubTask("x1", "普通A", false));
@@ -701,6 +756,8 @@ namespace FocusTodo
                 Check(false, "焦点测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
 
+            PopupMaskTests();
+
             Console.WriteLine("== 24. 开机启动用最高权限（计划任务）=");
             string createArgs = Startup.BuildCreateArgs(@"C:\工具\待办清单.exe");
             Check(createArgs.Contains("/sc onlogon"), "登录时触发（onlogon）");
@@ -782,8 +839,712 @@ namespace FocusTodo
                 Check(false, "重试测试异常: " + ex.GetType().Name + " " + ex.Message);
             }
 
+            Console.WriteLine("== 28. 任务栏最小化与收起动画 ==");
+            MinimizeTests();
+
+            Console.WriteLine("== 29. 行内输入：点空白处保存 ==");
+            ClickAwayTests(dir);
+
             Console.WriteLine();
             Console.WriteLine("RESULT  pass=" + _pass + "  fail=" + _fail);
+        }
+
+        /// <summary>模拟抬起一次左键（走真实 WPF 鼠标事件路由，但不移动系统鼠标）。</summary>
+        static void RaiseLeftMouseUp(UIElement target)
+        {
+            MouseButtonEventArgs e = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left);
+            e.RoutedEvent = Mouse.MouseUpEvent;
+            target.RaiseEvent(e);
+        }
+
+        static UIElement ClickAwayBlank(MainWindow w)
+        {
+            // _holder 是窗口内容根，点击它（未落在任何控件上）就是点空白背景
+            System.Windows.Controls.Grid shell = (System.Windows.Controls.Grid)w.Content;
+            System.Windows.Controls.Border holder = (System.Windows.Controls.Border)shell.Children[0];
+            return (UIElement)holder.Child;
+        }
+
+        /// <summary>
+        /// 设置 / 这条的设置 打开时，整窗遮罩不能铺到主卡片圆角以外 ——
+        /// 否则四个圆角会被填成直角，看起来像给软件外面又套了一个方框。
+        /// </summary>
+        static void PopupMaskTests()
+        {
+            Console.WriteLine("== 23d. 设置遮罩要跟着窗口圆角收边 ==");
+            try
+            {
+                TestHost h = new TestHost();
+                TaskItem task = Make("遮罩测试", 1, 1000);
+                h.Data.Todo.Add(task);
+
+                foreach (bool taskPanel in new bool[] { false, true })
+                {
+                    if (taskPanel) h.Data.SettingsTask = task;
+                    else h.Data.ShowSettings = true;
+                    string label = taskPanel ? "这条的设置" : "设置";
+
+                    UiBuilder b = new UiBuilder(h);
+                    System.Windows.Controls.Border root = b.Build(Theme.Create(true), 420, 680);
+                    root.Measure(new Size(420, 680));
+                    root.Arrange(new Rect(0, 0, 420, 680));
+                    root.UpdateLayout();
+
+                    System.Windows.Controls.Border mask = null;
+                    foreach (DependencyObject d in Descendants(root))
+                    {
+                        System.Windows.Controls.Border bd = d as System.Windows.Controls.Border;
+                        if (bd == null) continue;
+                        SolidColorBrush br = bd.Background as SolidColorBrush;
+                        if (br != null && br.Color.A == 0xA6 && br.Color.R == 0 && br.Color.G == 0 && br.Color.B == 0)
+                        {
+                            mask = bd;
+                            break;
+                        }
+                    }
+                    Check(mask != null, label + "：找得到整窗遮罩");
+                    if (mask == null) continue;
+
+                    Eq(mask.ActualWidth, root.ActualWidth - 2, label + "：遮罩宽度按边框内区铺满");
+                    Eq(mask.ActualHeight, root.ActualHeight - 2, label + "：遮罩高度按边框内区铺满");
+                    Check(mask.CornerRadius.TopLeft == 13 && mask.CornerRadius.TopRight == 13
+                        && mask.CornerRadius.BottomLeft == 13 && mask.CornerRadius.BottomRight == 13,
+                        label + "：遮罩四角带圆角，贴合主卡片的圆角");
+
+                    // 真的画一遍：四个圆角弧线以外的像素必须是全透明，不能有遮罩的黑色。
+                    System.Windows.Media.Imaging.RenderTargetBitmap rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                        840, 1360, 192, 192, PixelFormats.Pbgra32);
+                    rtb.Render(root);
+                    int[][] pts = new int[][]
+                    {
+                        new int[] { 1, 1 }, new int[] { 838, 1 },
+                        new int[] { 1, 1358 }, new int[] { 838, 1358 }
+                    };
+                    bool cornersClear = true;
+                    foreach (int[] p in pts)
+                    {
+                        byte[] px = new byte[4];
+                        rtb.CopyPixels(new Int32Rect(p[0], p[1], 1, 1), px, 4, 0);
+                        if (px[3] != 0) cornersClear = false;
+                    }
+                    Check(cornersClear, label + "：四个圆角外没有铺到遮罩（不会多出一圈方框）");
+                }
+            }
+            catch (Exception ex)
+            {
+                Check(false, "设置遮罩测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+        }
+
+        static void ClickAwayTests(string dir)
+        {
+            MainWindow w = null;
+            try
+            {
+                Store.DirOverride = Path.Combine(dir, "click-away");
+                Directory.CreateDirectory(Store.DirOverride);
+                Store s = new Store();
+                w = new MainWindow(s);
+                w.Show();
+                PumpDispatcherFor(60);
+
+                w.BeginAddTask();
+                PumpDispatcherFor(30);
+                System.Windows.Controls.TextBox input = w.PendingEditInput;
+                FrameworkElement editor = w.PendingEditSurface;
+                Check(w.State.AddingTask && input != null, "新建时出现输入框");
+
+                input.Text = "  点空白保存的新事项  ";
+                RaiseLeftMouseUp(input);
+                Check(w.State.AddingTask, "点在输入框文字上不提交");
+                Eq(s.Tasks.Count, 0, "点输入框内不会多出事项");
+
+                RaiseLeftMouseUp(editor);
+                Check(w.State.AddingTask, "点在输入框外框（内边距）上也不提交");
+                Eq(s.Tasks.Count, 0, "点输入框外框不会多出事项");
+
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Check(!w.State.AddingTask, "点空白处后退出新建状态");
+                Eq(s.Tasks.Count, 1, "点空白处保存新建事项");
+                Eq(s.Tasks[0].Title, "点空白保存的新事项", "保存时去掉首尾空格");
+                Check(w.PendingEditInput == null, "保存后输入框收起");
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Eq(s.Tasks.Count, 1, "保存后重复失焦不会多建一条");
+
+                w.BeginAddTask();
+                w.PendingEditInput.Text = "   ";
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Eq(s.Tasks.Count, 1, "空白内容点空白处不保存一条空事项");
+                Check(!w.State.AddingTask, "空内容点空白处也会退出新建状态");
+
+                TaskItem t = s.Tasks[0];
+                w.BeginEditTitle(t);
+                w.PendingEditInput.Text = "  点空白改名  ";
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Eq(t.Title, "点空白改名", "改名时点空白处保存新标题");
+                Check(w.State.EditingTitle == null, "改名保存后退出编辑");
+
+                w.BeginAddSub(t);
+                w.PendingEditInput.Text = "点空白添加的具体工作";
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Eq(t.Subs.Count, 1, "添加具体工作时点空白处保存");
+                Check(w.State.EditingSub == null, "添加具体工作保存后退出编辑");
+
+                SubTask sub = t.Subs[0];
+                w.BeginEditSubTitle(t, sub);
+                w.PendingEditInput.Text = "  具体工作改名  ";
+                RaiseLeftMouseUp(ClickAwayBlank(w));
+                Eq(sub.Title, "具体工作改名", "具体工作改名时点空白处保存");
+                Check(w.State.EditingSubTitle == null, "具体工作改名保存后退出编辑");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "点空白保存测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                if (w != null) w.Close();
+            }
+        }
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        static void PumpDispatcherFor(int milliseconds)
+        {
+            DispatcherFrame frame = new DispatcherFrame();
+            DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Normal);
+            timer.Interval = TimeSpan.FromMilliseconds(milliseconds);
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                frame.Continue = false;
+            };
+            timer.Start();
+            Dispatcher.PushFrame(frame);
+        }
+
+        static bool PumpDispatcherUntil(Func<bool> done, int timeoutMs)
+        {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!done() && sw.ElapsedMilliseconds < timeoutMs) PumpDispatcherFor(15);
+            return done();
+        }
+
+        const double GapForTest = 28.0; // 窗口左右 / 上下各留 14 DIP 给投影
+
+        static void MinimizeTests()
+        {
+            MainWindow w = null;
+            try
+            {
+                Store s = new Store();
+                s.Settings.CloseToTray = false;
+                // 自测窗口必须可见，WPF 才会持续收到渲染帧，动画时钟才会走完。
+                s.Settings.Topmost = true;
+                s.Settings.Opacity = 1.0;
+                s.Settings.X = 20;
+                s.Settings.Y = 0;
+                s.Settings.H = 560;
+                s.Tasks.Add(Make("收起动画测试", 1, 1000));
+                // 最小化发生在 WM_SYSCOMMAND 的同步处理里：缓存没有命中时必须立即返回走兜底，
+                // 不能在这里同步启动 / 等待 PowerShell 查询（那会把窗口冻住好几秒）。
+                System.Diagnostics.Stopwatch cacheWatch = System.Diagnostics.Stopwatch.StartNew();
+                Rect noCache;
+                bool cacheHit = TaskbarButton.TryGetCached("Z:\\FocusTodo-no-such-app.exe", "FocusTodo-no-such-window",
+                    new System.Drawing.Rectangle(0, 0, 1, 1), out noCache);
+                cacheWatch.Stop();
+                Check(!cacheHit && noCache.IsEmpty && cacheWatch.ElapsedMilliseconds < 50,
+                    "任务栏按钮缓存未命中时立即返回（最小化路径不阻塞等待查询）");
+                // 注入一个确定的任务栏按钮矩形，让锚点几何不依赖当前机器的任务栏状态。
+                TaskbarButton.SetTestBounds(new Rect(900, 1392, 44, 48));
+                w = new MainWindow(s);
+                w.ShowActivated = false;
+                w.Show();
+                PumpDispatcherFor(30);
+
+                const int WM_SYSCOMMAND = 0x0112;
+                const int SC_MINIMIZE = 0xF020;
+                const int WS_MINIMIZEBOX = 0x00020000;
+                IntPtr hwnd = new WindowInteropHelper(w).Handle;
+                Check(hwnd != IntPtr.Zero, "真实窗口已创建，可以接收任务栏消息");
+                Check((GetWindowLong(hwnd, -16) & WS_MINIMIZEBOX) != 0,
+                    "无边框窗口补上了 WS_MINIMIZEBOX（任务栏才会把它当可最小化窗口）");
+
+                bool animation = SystemParameters.ClientAreaAnimation;
+                double shadowBefore = w.MinimizeAnimationShadowOpacity;
+                Check(shadowBefore > 0.01, "静止窗口保留原有主卡片投影");
+
+                Rect normalBounds = w.MinimizeAnimationWindowBounds;
+                Check(Math.Abs(normalBounds.Width - w.ActualWidth) < 1.0 &&
+                      Math.Abs(normalBounds.Height - w.ActualHeight) < 1.0,
+                    "静止时动画几何就是正常窗口大小");
+                RECT initialRect;
+                Check(GetWindowRect(hwnd, out initialRect), "能读取真实窗口矩形");
+                double initialPxW = initialRect.Right - initialRect.Left;
+                double initialPxH = initialRect.Bottom - initialRect.Top;
+                double pxPerDip = w.ActualWidth > 0 ? initialPxW / w.ActualWidth : 1.0;
+                Check(Math.Abs(initialPxW - normalBounds.Width * pxPerDip) < 2.0 &&
+                      Math.Abs(initialPxH - normalBounds.Height * pxPerDip) < 2.0,
+                    "真实 HWND 矩形与正常窗口几何一致");
+
+                Rect buttonRect;
+                bool hasButton = w.TryGetTaskbarButtonBounds(out buttonRect);
+                Point expectedAnchor = new Point();
+                if (hasButton)
+                {
+                    FrameworkElement content = (FrameworkElement)w.Content;
+                    expectedAnchor = content.PointFromScreen(new Point(
+                        buttonRect.Left + buttonRect.Width / 2, buttonRect.Top + buttonRect.Height / 2));
+                    Console.WriteLine("  [任务栏锚点] 按钮矩形=" + buttonRect + " 窗口内中心=" + expectedAnchor);
+                }
+                else
+                {
+                    Console.WriteLine("  [任务栏锚点] 当前环境没有取到任务栏按钮，将验证回退路径");
+                }
+
+                SendMessage(hwnd, WM_SYSCOMMAND, new IntPtr(SC_MINIMIZE), IntPtr.Zero);
+                Rect hostBefore = Rect.Empty;
+                Rect heldHost = Rect.Empty;
+                if (animation)
+                {
+                    Check(w.MinimizeAnimationActive, "收到最小化命令后先播放收起动画");
+                    Check(w.WindowState == WindowState.Normal, "动画刚开始时尚未跳到最小化状态");
+                    hostBefore = w.MinimizeAnimationHostBounds;
+                    Check(hostBefore.Width >= normalBounds.Width - 0.1 &&
+                          hostBefore.Height >= normalBounds.Height - 0.1 &&
+                          (hostBefore.Width > normalBounds.Width + 1.0 || hostBefore.Height > normalBounds.Height + 1.0),
+                        "收起开始前承载窗口已一次性扩成整条动画路径的并集");
+                    Check(Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                        "动画开始时真实窗口尺寸就是固定的并集尺寸，而不是当前可见内容的尺寸");
+                    if (hasButton)
+                    {
+                        Check(w.MinimizeAnimationAnchoredToButton, "本次收起以任务栏按钮为锚点");
+                        Check(Math.Abs(w.MinimizeAnimationAnchor.X - expectedAnchor.X) < 1.0 &&
+                              Math.Abs(w.MinimizeAnimationAnchor.Y - expectedAnchor.Y) < 1.0,
+                            "缩放锚点对准任务栏按钮的中心");
+                    }
+                    else
+                    {
+                        Check(!w.MinimizeAnimationAnchoredToButton, "找不到任务栏按钮时走底边中点回退");
+                    }
+                    PumpDispatcherFor(60);
+                    Check(w.MinimizeAnimationActive && w.WindowState == WindowState.Normal,
+                        "动画中段窗口仍在正常运行，没有提前消失");
+                    double midScale = w.MinimizeAnimationScale;
+                    Check(midScale > 0 && midScale < 0.999, "动画中段内容已经缩小");
+                    Check(Math.Abs(w.MinimizeAnimationOpacity - 1.0) < 0.0001,
+                        "动画中段保持不透明（是往下缩，不是淡出）");
+                    Check(w.MinimizeAnimationShadowOpacity < shadowBefore * 0.5,
+                        "收起时投影先淡掉，不再随窗口缩成一圈黑晕");
+
+                    Rect midBounds = w.MinimizeAnimationWindowBounds;
+                    Point midAnchor = w.MinimizeAnimationAnchor;
+                    Check(Math.Abs(midBounds.Width - normalBounds.Width * midScale) < 0.05 &&
+                          Math.Abs(midBounds.Height - normalBounds.Height * midScale) < 0.05,
+                        "收起中段窗口宽高和内容按同一比例同步缩小（不会只缩宽或只缩高）");
+                    Check(Math.Abs(midBounds.Left - (normalBounds.Left + (1.0 - midScale) * midAnchor.X)) < 0.05 &&
+                          Math.Abs(midBounds.Top - (normalBounds.Top + (1.0 - midScale) * midAnchor.Y)) < 0.05,
+                        "收起中段窗口真实位置朝任务栏按钮锚点同步移动");
+                    Check(w.MinimizeAnimationAnchorAligned, "收起中段内容始终精确绕着任务栏按钮锚点缩放");
+                    Rect midHost = w.MinimizeAnimationHostBounds;
+                    Check(Math.Abs(midHost.Left - hostBefore.Left) < 0.1 &&
+                          Math.Abs(midHost.Top - hostBefore.Top) < 0.1 &&
+                          Math.Abs(midHost.Width - hostBefore.Width) < 0.1 &&
+                          Math.Abs(midHost.Height - hostBefore.Height) < 0.1,
+                        "收起中段承载窗口的矩形完全不变（不再逐帧改 Left/Top/Width/Height）");
+                    Check(Math.Abs(w.ActualWidth - midHost.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - midHost.Height) <= 1.5,
+                        "收起中段真实窗口客户区保持固定的并集大小，不再跟着逐帧缩放");
+                    RECT midHwnd;
+                    Check(GetWindowRect(hwnd, out midHwnd), "动画中能读取真实窗口矩形");
+                    double midPxW = midHwnd.Right - midHwnd.Left;
+                    double midPxH = midHwnd.Bottom - midHwnd.Top;
+                    Check(Math.Abs(midPxW - midHost.Width * pxPerDip) <= 2.0 &&
+                          Math.Abs(midPxH - midHost.Height * pxPerDip) <= 2.0,
+                        "系统 HWND 矩形就是固定的动画并集矩形，动画中途没有改窗口大小");
+                    Check(midHost.Left <= midBounds.Left + 0.1 && midHost.Top <= midBounds.Top + 0.1 &&
+                          midHost.Right >= midBounds.Right - 0.1 && midHost.Bottom >= midBounds.Bottom - 0.1,
+                        "固定的承载窗口完整包住缩小中的可见内容（不会被窗口边缘裁掉）");
+                    Check(midHost.Width > midBounds.Width + 1.0 || midHost.Height > midBounds.Height + 1.0,
+                        "动画中段可见内容已经缩小，但承载窗口没有跟着缩小");
+
+                    FrameworkElement contentRoot = (FrameworkElement)w.Content;
+                    Check(Math.Abs(contentRoot.ActualWidth - normalBounds.Width) < 1.0 &&
+                          Math.Abs(contentRoot.ActualHeight - normalBounds.Height) < 1.0,
+                        "内容根节点保持原始布局尺寸，只靠同一 ScaleTransform 整体缩放");
+
+                    double finalScale = w.MinimizeAnimationTargetScale;
+                    Check(finalScale > 0 && finalScale < 0.2, "知道本次收起的目标比例");
+                    Check(PumpDispatcherUntil(delegate
+                    {
+                        return Math.Abs(w.MinimizeAnimationScale - finalScale) < 0.0001;
+                    }, 1200), "收起动画会一路缩到目标比例");
+                    Check(w.MinimizeAnimationActive && w.WindowState == WindowState.Normal &&
+                          Math.Abs(w.MinimizeAnimationScale - finalScale) < 0.0001,
+                        "到达最小比例后先保持最后小窗几帧、让最后一帧真正上屏，再交给系统最小化（不会提前消失闪一下）");
+
+                    Check(PumpDispatcherUntil(delegate { return !w.MinimizeAnimationActive; }, 1500),
+                        "短动画会自行播完");
+                }
+                else
+                {
+                    Check(!w.MinimizeAnimationActive, "系统关闭界面动画时不强行播放");
+                }
+                Check(w.WindowState == WindowState.Minimized, "动画播完（或系统禁用动画时）才真正最小化");
+                Check(!w.MinimizeAnimationActive, "最小化完成后动画状态已清除");
+
+                if (animation)
+                {
+                    double held = w.MinimizeAnimationScale;
+                    Check(held > 0 && held < 0.2, "最小化完成后真实窗口保持收起时的小比例（不在收尾瞬间弹回原大）");
+                    Check(Math.Abs(w.MinimizeAnimationOpacity - 1.0) < 0.0001, "最小化完成后保持不透明");
+                    Check(w.MinimizeAnimationShadowOpacity < 0.001, "最小化完成后投影保持淡出，恢复时不会先闪一圈黑影");
+                    Rect heldBounds = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(heldBounds.Width - normalBounds.Width * held) < 0.05 &&
+                          Math.Abs(heldBounds.Height - normalBounds.Height * held) < 0.05,
+                        "最小化后保留的可见内容几何仍是收起时的小窗口，不会在收尾还原成大窗口闪一下");
+                    heldHost = w.MinimizeAnimationHostBounds;
+                    Check(Math.Abs(heldHost.Left - hostBefore.Left) < 0.1 &&
+                          Math.Abs(heldHost.Top - hostBefore.Top) < 0.1 &&
+                          Math.Abs(heldHost.Width - hostBefore.Width) < 0.1 &&
+                          Math.Abs(heldHost.Height - hostBefore.Height) < 0.1 &&
+                          Math.Abs(w.ActualWidth - heldHost.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - heldHost.Height) <= 1.5,
+                        "最小化后承载窗口保持动画并集不变，恢复展开时无需再改窗口几何");
+
+                    // 直接由 WindowState 恢复，验证展开第一帧和收起末帧是同一个小窗口几何。
+                    w.WindowState = WindowState.Normal;
+                    Check(w.RestoreAnimationActive, "最小化状态恢复为 Normal 时立即开始展开动画");
+                    double seamScale = w.MinimizeRestoreStartScale;
+                    Rect seamBounds = w.MinimizeRestoreStartBounds;
+                    Check(Math.Abs(seamScale - held) < 0.0001 &&
+                          Math.Abs(seamBounds.Width - heldBounds.Width) < 0.001 &&
+                          Math.Abs(seamBounds.Height - heldBounds.Height) < 0.001 &&
+                          Math.Abs(seamBounds.Left - heldBounds.Left) < 0.001 &&
+                          Math.Abs(seamBounds.Top - heldBounds.Top) < 0.001,
+                        "展开第一帧沿用收起后的同一个小窗口几何，不会先闪一下原大小");
+                    Rect seamHost = w.MinimizeAnimationHostBounds;
+                    Check(Math.Abs(seamHost.Left - heldHost.Left) < 0.1 &&
+                          Math.Abs(seamHost.Top - heldHost.Top) < 0.1 &&
+                          Math.Abs(seamHost.Width - heldHost.Width) < 0.1 &&
+                          Math.Abs(seamHost.Height - heldHost.Height) < 0.1 &&
+                          w.MinimizeAnimationAnchorAligned,
+                        "直接恢复时承载窗口与第一帧都直接沿用收起末帧，不发生窗口几何跳变");
+                    Check(PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500),
+                        "直接把 WindowState 恢复为 Normal 的展开动画会自行播完");
+                    Rect seamRestored = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(seamRestored.Width - normalBounds.Width) < 0.1 &&
+                          Math.Abs(seamRestored.Height - normalBounds.Height) < 0.1 &&
+                          Math.Abs(seamRestored.Left - normalBounds.Left) < 0.1 &&
+                          Math.Abs(seamRestored.Top - normalBounds.Top) < 0.1,
+                        "直接 WindowState 恢复后可见内容回到原始大小原位");
+                    Check(Math.Abs(w.ActualWidth - seamHost.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - seamHost.Height) <= 1.5,
+                        "直接 WindowState 恢复完成后承载窗口保持固定并集，不再收缩造成交接空帧");
+                }
+
+                w.ShowFromTray();
+                PumpDispatcherFor(350);
+                Check(w.WindowState == WindowState.Normal && w.IsVisible, "从任务栏恢复后窗口保持正常显示");
+                Check(!w.MinimizeAnimationActive && Math.Abs(w.MinimizeAnimationOpacity - 1.0) < 0.0001 &&
+                      Math.Abs(w.MinimizeAnimationShadowOpacity - shadowBefore) < 0.0001,
+                    "恢复完成后旧动画不会再收走窗口，透明度与投影恢复原样");
+                Rect restoredBounds = w.MinimizeAnimationWindowBounds;
+                Check(Math.Abs(restoredBounds.Left - normalBounds.Left) < 0.1 &&
+                      Math.Abs(restoredBounds.Top - normalBounds.Top) < 0.1 &&
+                      Math.Abs(restoredBounds.Width - normalBounds.Width) < 0.1 &&
+                      Math.Abs(restoredBounds.Height - normalBounds.Height) < 0.1,
+                    "恢复完成后可见内容回到原来的位置和大小");
+                Check(Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                      Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                    "恢复完成后承载窗口继续使用固定并集（不再缩回普通窗口）");
+
+                // 承载窗口常驻后，拖动 / 保存必须仍按正常窗口几何工作，不能把透明并集写进存档。
+                double moveX = normalBounds.Left - 40, moveY = normalBounds.Top + 25;
+                w.MoveWindowToForTest(moveX, moveY);
+                PumpDispatcherFor(40);
+                Rect moved = w.MinimizeAnimationWindowBounds;
+                Rect movedHost = w.MinimizeAnimationHostBounds;
+                Check(Math.Abs(moved.Left - moveX) < 0.1 && Math.Abs(moved.Top - moveY) < 0.1 &&
+                      Math.Abs(moved.Width - normalBounds.Width) < 0.1 &&
+                      Math.Abs(moved.Height - normalBounds.Height) < 0.1,
+                    "常驻承载窗口下拖动：可见内容完整跟到新位置，尺寸不变");
+                Check(Math.Abs(movedHost.Left - (hostBefore.Left - 40)) < 0.6 &&
+                      Math.Abs(movedHost.Top - (hostBefore.Top + 25)) < 0.6 &&
+                      Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                      Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                    "常驻承载窗口下拖动：真实窗口与可见内容同步平移，仍保持并集尺寸");
+                w.SaveNowForTest();
+                Check(Math.Abs(w.CurrentSettings.X - moveX) < 0.01 && Math.Abs(w.CurrentSettings.Y - moveY) < 0.01 &&
+                      Math.Abs(w.CurrentSettings.H - (normalBounds.Height - GapForTest)) < 0.01,
+                    "常驻承载窗口下存盘：位置和高度写的是正常窗口，不是透明并集");
+                w.MoveWindowToForTest(normalBounds.Left, normalBounds.Top);
+                PumpDispatcherFor(40);
+
+                double grownH = normalBounds.Height + 60;
+                w.ResizeHeightForTest(grownH);
+                PumpDispatcherFor(40);
+                Rect resized = w.MinimizeAnimationWindowBounds;
+                Rect resizedHost = w.MinimizeAnimationHostBounds;
+                Check(Math.Abs(resized.Height - grownH) < 0.1 &&
+                      Math.Abs(resized.Width - normalBounds.Width) < 0.1 &&
+                      Math.Abs(resized.Left - normalBounds.Left) < 0.1 &&
+                      Math.Abs(resized.Top - normalBounds.Top) < 0.1,
+                    "常驻承载窗口下拖右下角调高：可见卡片按正常位置变高");
+                Check(resizedHost.Bottom >= resized.Bottom - 0.1 &&
+                      Math.Abs(w.ActualHeight - resizedHost.Height) <= 1.5,
+                    "调高后承载窗口的下沿至少包住整个可见卡片");
+                w.SaveNowForTest();
+                Check(Math.Abs(w.CurrentSettings.H - (grownH - GapForTest)) < 0.01 &&
+                      Math.Abs(w.CurrentSettings.X - normalBounds.Left) < 0.01 &&
+                      Math.Abs(w.CurrentSettings.Y - normalBounds.Top) < 0.01,
+                    "调高后的存档值仍是正常窗口高度与位置");
+                w.ResizeHeightForTest(normalBounds.Height);
+                PumpDispatcherFor(40);
+                Check(Math.Abs(w.MinimizeAnimationWindowBounds.Height - normalBounds.Height) < 0.1,
+                    "恢复原高度后可见卡片回到开始时的高度");
+                w.SaveNowForTest();
+                Check(Math.Abs(w.CurrentSettings.H - (normalBounds.Height - GapForTest)) < 0.01,
+                    "恢复原高度后存档高度也还原");
+
+                w.MinimizeApp();
+                if (animation) Check(w.MinimizeAnimationActive, "恢复后点标题栏的最小化按钮也会播放动画");
+                w.ShowFromTray();
+                Check(!w.MinimizeAnimationActive, "动画尚未播完时唤回会立即取消收起动画");
+                Check(Math.Abs(w.MinimizeAnimationScale - 1.0) < 0.0001, "中途唤回会还原缩放");
+                Check(Math.Abs(w.MinimizeAnimationOpacity - 1.0) < 0.0001, "中途唤回会还原透明度");
+                Check(Math.Abs(w.MinimizeAnimationAnchor.X) < 0.0001 && Math.Abs(w.MinimizeAnimationAnchor.Y) < 0.0001,
+                    "中途唤回会还原缩放锚点");
+                Check(Math.Abs(w.MinimizeAnimationShadowOpacity - shadowBefore) < 0.0001,
+                    "中途唤回会还原投影");
+                Rect cancelledBounds = w.MinimizeAnimationWindowBounds;
+                Check(Math.Abs(cancelledBounds.Width - normalBounds.Width) < 0.1 &&
+                      Math.Abs(cancelledBounds.Height - normalBounds.Height) < 0.1 &&
+                      Math.Abs(cancelledBounds.Left - normalBounds.Left) < 0.1 &&
+                      Math.Abs(cancelledBounds.Top - normalBounds.Top) < 0.1,
+                    "中途唤回立即把真实窗口还原到原位置和原大小，不会卡在小窗口");
+                Check(Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                      Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                    "中途唤回承载窗口保持固定并集，不再改窗口大小造成空帧");
+                Rect cancelledHost = w.MinimizeAnimationHostBounds;
+                Check(Math.Abs(cancelledHost.Left - hostBefore.Left) < 0.1 &&
+                      Math.Abs(cancelledHost.Top - hostBefore.Top) < 0.1 &&
+                      Math.Abs(cancelledHost.Width - hostBefore.Width) < 0.1 &&
+                      Math.Abs(cancelledHost.Height - hostBefore.Height) < 0.1,
+                    "中途唤回承载窗口保持并集几何不变");
+                PumpDispatcherFor(350);
+                Check(w.WindowState == WindowState.Normal && w.IsVisible && !w.MinimizeAnimationActive,
+                    "中途取消后旧动画不会再最小化窗口");
+
+                if (animation)
+                {
+                    w.MinimizeApp();
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500),
+                        "完整收起播完后窗口处于最小化");
+
+                    w.ShowFromTray();
+                    Check(w.WindowState == WindowState.Normal && w.IsVisible, "从最小化恢复后窗口正常显示");
+                    Check(w.RestoreAnimationActive, "从最小化恢复时播放展开动画");
+                    double beginScale = w.MinimizeAnimationScale;
+                    // 允许 ShowFromTray 返回后的亚毫秒级第一帧推进（刚订阅 Rendering 时偶尔已经来了一帧），
+                    // 但不能是「抢前台期间就先跑了一大段」：那样 beginScale 会明显大于起始比例。
+                    Check(beginScale > 0 && beginScale < 0.2 &&
+                          beginScale >= w.MinimizeRestoreStartScale - 0.0001 &&
+                          beginScale - w.MinimizeRestoreStartScale < 0.01,
+                        "ShowFromTray 返回时展开动画才从所记录的第一帧启动（前台激活阻塞期间不先跑一段再卡住）");
+                    double startScale = w.MinimizeAnimationScale;
+                    Check(startScale < 0.999 && startScale > 0, "展开动画从任务栏按钮大小附近开始");
+                    Rect startBounds = w.MinimizeAnimationWindowBounds;
+                    Point restoreAnchor = w.MinimizeAnimationAnchor;
+                    Rect startHost = w.MinimizeAnimationHostBounds;
+                    Check(Math.Abs(startBounds.Width - normalBounds.Width * startScale) < 0.05 &&
+                          Math.Abs(startBounds.Height - normalBounds.Height * startScale) < 0.05,
+                        "展开第一帧可见内容仍是收起末帧的比例和锚点位置");
+                    Check(Math.Abs(startHost.Left - heldHost.Left) < 0.1 &&
+                          Math.Abs(startHost.Top - heldHost.Top) < 0.1 &&
+                          Math.Abs(startHost.Width - heldHost.Width) < 0.1 &&
+                          Math.Abs(startHost.Height - heldHost.Height) < 0.1 &&
+                          Math.Abs(w.ActualWidth - startHost.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - startHost.Height) <= 1.5,
+                        "托盘唤回展开时承载窗口保持并集几何不变，不再重设窗口位置大小");
+                    Check(startHost.Left <= startBounds.Left + 0.1 && startHost.Top <= startBounds.Top + 0.1 &&
+                          startHost.Right >= startBounds.Right - 0.1 && startHost.Bottom >= startBounds.Bottom - 0.1 &&
+                          w.MinimizeAnimationAnchorAligned,
+                        "展开第一帧完整落在固定承载窗口内且对准任务栏按钮锚点");
+
+                    PumpDispatcherFor(60);
+                    Check(w.RestoreAnimationActive && w.MinimizeAnimationScale > startScale &&
+                          w.MinimizeAnimationScale < 1.0,
+                        "展开动画中段仍在放大");
+                    double expandScale = w.MinimizeAnimationScale;
+                    Rect expandBounds = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(expandBounds.Width - normalBounds.Width * expandScale) < 0.05 &&
+                          Math.Abs(expandBounds.Height - normalBounds.Height * expandScale) < 0.05,
+                        "展开中段宽高与缩放比例同步（不会压扁或只长一边）");
+                    Check(Math.Abs(expandBounds.Left - (normalBounds.Left + (1.0 - expandScale) * restoreAnchor.X)) < 0.05 &&
+                          Math.Abs(expandBounds.Top - (normalBounds.Top + (1.0 - expandScale) * restoreAnchor.Y)) < 0.05,
+                        "展开中段窗口从锚点方向同步向左上扩张回原位");
+                    Check(expandBounds.Width > startBounds.Width && expandBounds.Width < normalBounds.Width &&
+                          w.MinimizeAnimationAnchorAligned,
+                        "展开中段可见内容从锚点方向持续变大并保持锚点不动");
+                    Rect expandHost = w.MinimizeAnimationHostBounds;
+                    Check(Math.Abs(expandHost.Left - startHost.Left) < 0.1 &&
+                          Math.Abs(expandHost.Top - startHost.Top) < 0.1 &&
+                          Math.Abs(expandHost.Width - startHost.Width) < 0.1 &&
+                          Math.Abs(expandHost.Height - startHost.Height) < 0.1 &&
+                          Math.Abs(w.ActualWidth - expandHost.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - expandHost.Height) <= 1.5,
+                        "展开中段承载窗口始终固定为并集，不会逐帧改变真实窗口大小");
+                    RECT expandHwnd;
+                    Check(GetWindowRect(hwnd, out expandHwnd), "展开中能读取真实窗口矩形");
+                    Check(Math.Abs((expandHwnd.Right - expandHwnd.Left) - expandHost.Width * pxPerDip) <= 2.0 &&
+                          Math.Abs((expandHwnd.Bottom - expandHwnd.Top) - expandHost.Height * pxPerDip) <= 2.0,
+                        "展开中系统 HWND 始终保持固定的并集矩形");
+                    Check(expandHost.Left <= expandBounds.Left + 0.1 && expandHost.Top <= expandBounds.Top + 0.1 &&
+                          expandHost.Right >= expandBounds.Right - 0.1 && expandHost.Bottom >= expandBounds.Bottom - 0.1 &&
+                          (expandHost.Width > expandBounds.Width + 1.0 || expandHost.Height > expandBounds.Height + 1.0),
+                        "展开中可见内容完整落在固定承载窗口里，窗口边缘不裁切也不拉扯内容");
+
+                    Check(PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500),
+                        "展开动画会自行播完");
+                    Check(Math.Abs(w.MinimizeAnimationScale - 1.0) < 0.0001, "展开完成后回到原始大小");
+                    Check(Math.Abs(w.MinimizeAnimationOpacity - 1.0) < 0.0001, "展开过程保持不透明");
+                    Check(Math.Abs(w.MinimizeAnimationShadowOpacity - shadowBefore) < 0.0001, "展开完成后投影恢复原样");
+                    Check(Math.Abs(w.MinimizeAnimationAnchor.X) < 0.0001 && Math.Abs(w.MinimizeAnimationAnchor.Y) < 0.0001,
+                        "展开完成后锚点归零，不影响下次动画");
+                    Check(!w.MinimizeAnimationActive, "展开完成后没有残留的收起状态");
+                    Rect expanded = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(expanded.Width - normalBounds.Width) < 0.1 &&
+                          Math.Abs(expanded.Height - normalBounds.Height) < 0.1 &&
+                          Math.Abs(expanded.Left - normalBounds.Left) < 0.1 &&
+                          Math.Abs(expanded.Top - normalBounds.Top) < 0.1,
+                        "展开完成后可见内容回到原位置原大小");
+                    Check(Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                        "展开完成后承载窗口保持固定并集，收尾没有真实窗口几何交接");
+
+                    // 任务栏点击恢复走的是 WindowState 变回 Normal，也应当播放展开动画
+                    w.MinimizeApp();
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500),
+                        "第二次收起完成");
+                    w.WindowState = WindowState.Normal;
+                    Check(w.RestoreAnimationActive, "系统把窗口恢复为 Normal 时也会播放展开动画");
+                    Check(w.MinimizeAnimationWindowBounds.Width < normalBounds.Width * 0.2,
+                        "WindowState 恢复的第一帧同样从小窗口开始");
+                    Check(PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500),
+                        "WindowState 恢复的展开动画能播完");
+                    Check(Math.Abs(w.MinimizeAnimationScale - 1.0) < 0.0001, "WindowState 恢复后大小正常");
+                    Rect stateRestored = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(stateRestored.Width - normalBounds.Width) < 0.1 &&
+                          Math.Abs(stateRestored.Height - normalBounds.Height) < 0.1 &&
+                          Math.Abs(w.ActualWidth - hostBefore.Width) <= 1.5 &&
+                          Math.Abs(w.ActualHeight - hostBefore.Height) <= 1.5,
+                        "WindowState 恢复后可见内容正常，承载窗口保持固定并集");
+
+                    // 展开到一半又被收起：从当前大小接着缩，不跳回原大
+                    w.MinimizeApp();
+                    PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500);
+                    w.ShowFromTray();
+                    PumpDispatcherFor(60);
+                    double midRestoreScale = w.MinimizeAnimationScale;
+                    w.MinimizeApp();
+                    Check(w.MinimizeAnimationActive && w.MinimizeAnimationScale >= midRestoreScale - 0.05,
+                        "展开中途再收起会从当前大小接着缩，不跳回原大");
+                    Rect reShrink = w.MinimizeAnimationWindowBounds;
+                    Check(Math.Abs(reShrink.Width - normalBounds.Width * w.MinimizeAnimationScale) < 0.05 &&
+                          Math.Abs(reShrink.Height - normalBounds.Height * w.MinimizeAnimationScale) < 0.05,
+                        "中途再收起时可见内容几何仍与当前缩放比例一致");
+                    Check(w.MinimizeAnimationAnchorAligned, "中途再收起时可见内容仍精确绕着任务栏按钮锚点缩放");
+                    w.ShowFromTray();
+
+                    // 换屏后再最小化：新并集比旧并集小、还整体偏右（旧代码会把承载窗口缩回去并右移原点，
+                    // 原点一动 DWM 就把旧表面摆到新原点，WPF 补新帧前会闪出一帧旧画面）。
+                    // 承载窗口只能扩不能缩、原点不能右移。
+                    PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500);
+                    TaskbarButton.SetTestBounds(new Rect(4645, 1032, 44, 48));
+                    w.MoveWindowToForTest(3700, 100);
+                    PumpDispatcherFor(40);
+                    Rect hostAfterMove = w.MinimizeAnimationHostBounds;
+                    w.MinimizeApp();
+                    Check(w.MinimizeAnimationActive, "换屏后再点最小化也会播放收起动画");
+                    Rect hostCross = w.MinimizeAnimationHostBounds;
+                    Check(hostCross.Left <= hostAfterMove.Left + 0.1 && hostCross.Top <= hostAfterMove.Top + 0.1 &&
+                          hostCross.Right >= hostAfterMove.Right - 0.1 && hostCross.Bottom >= hostAfterMove.Bottom - 0.1,
+                        "换屏后最小化：承载窗口只扩不缩、原点不右移（不会再闪旧画面）");
+                    Check(hostCross.Left <= 3700.1 && hostCross.Top <= 100.1 &&
+                          hostCross.Right >= 3700 + normalBounds.Width - 0.1 &&
+                          hostCross.Bottom >= 100 + normalBounds.Height - 0.1,
+                        "换屏后最小化：承载窗口仍完整包住可见内容");
+                    Check(w.MinimizeAnimationAnchorAligned, "换屏后最小化：内容仍绕着当前任务栏按钮锚点缩放");
+                    PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500);
+                    w.ShowFromTray();
+                    PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500);
+                    TaskbarButton.SetTestBounds(new Rect(900, 1392, 44, 48));
+                    w.MoveWindowToForTest(normalBounds.Left, normalBounds.Top);
+                    PumpDispatcherFor(40);
+
+                    // 收起动画播到一半，窗口被系统最小化又立刻恢复：_minimizing 不能留在 true
+                    // （否则之后点最小化会被 BeginMinimizeAnimation 最前面的 if (_minimizing) return 挡掉，按钮像失效）。
+                    w.MinimizeApp();
+                    PumpDispatcherFor(30);
+                    Check(w.MinimizeAnimationActive, "中途系统恢复用例：收起动画已在播");
+                    w.WindowState = WindowState.Minimized;
+                    w.WindowState = WindowState.Normal;
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Normal && !w.RestoreAnimationActive; }, 1500),
+                        "收起动画中途被系统恢复后展开动画会走完");
+                    Check(!w.MinimizeAnimationActive, "收起动画中途被系统恢复后 _minimizing 已清除，不会卡住");
+                    Check(Math.Abs(w.MinimizeAnimationScale - 1.0) < 0.0001, "收起动画中途被系统恢复后画面回到原大小");
+                    w.MinimizeApp();
+                    Check(w.MinimizeAnimationActive, "被系统恢复后最小化按钮仍能再次触发收起动画");
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500),
+                        "被系统恢复后再次收起也能走完");
+                    w.ShowFromTray();
+                    PumpDispatcherUntil(delegate { return !w.RestoreAnimationActive; }, 1500);
+                    PumpDispatcherFor(40);
+
+                    // Rendering 事件停掉（窗口被隐藏，合成器不再来帧）时，兜底定时器也要把动画走完。
+                    w.MinimizeApp();
+                    PumpDispatcherFor(30);
+                    w.Hide();
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Minimized && !w.MinimizeAnimationActive; }, 1500),
+                        "Rendering 不再来帧时兜底定时器仍把收起动画走完（不会把最小化状态卡住）");
+                    w.ShowFromTray();
+                    Check(PumpDispatcherUntil(delegate { return w.WindowState == WindowState.Normal && !w.RestoreAnimationActive; }, 1500),
+                        "隐藏期间走完收起后仍能正常唤回并展开");
+
+                    // 鼠标捕获残留：_dragging 已被清零但捕获还挂在 _holder 上（旧 EndDrag 只在
+                    // _dragging 为 true 时释放）。不修的话窗口内所有按钮都点不动、还能拖，
+                    // 直到点了别的窗口才恢复。
+                    w.SimulateStaleCaptureForTest();
+                    Check(!w.HolderMouseCapturedForTest, "拖动状态已清但捕获还在时 EndDrag 也会释放鼠标捕获（不会让按钮全体失效）");
+                }
+            }
+            catch (Exception ex)
+            {
+                Check(false, "任务栏最小化测试异常: " + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                TaskbarButton.SetTestBounds(Rect.Empty);
+                if (w != null) w.Close();
+            }
         }
 
         static void HeaderDragTests()

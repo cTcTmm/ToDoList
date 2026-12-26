@@ -191,6 +191,27 @@ namespace FocusTodo
 
         public DateTime? DeadlineDate { get { return Due.Parse(Deadline); } }
 
+        /// <summary>
+        /// 排序用的最早截止日：自己的截止日期和未完成子项的截止日期里最早的一天。
+        /// 已完成的子项不参与；没有任何有效截止日期时返回 null。
+        /// </summary>
+        public DateTime? SortDeadline
+        {
+            get
+            {
+                DateTime? nearest = DeadlineDate;
+                for (int i = 0; i < Subs.Count; i++)
+                {
+                    SubTask s = Subs[i];
+                    if (s.Done) continue;
+                    DateTime? d = s.DeadlineDate;
+                    if (!d.HasValue) continue;
+                    if (!nearest.HasValue || d.Value < nearest.Value) nearest = d;
+                }
+                return nearest;
+            }
+        }
+
         /// <summary>这条自己的截止日期是否已到。</summary>
         public bool OwnOverdue { get { return Due.IsDue(Deadline); } }
 
@@ -448,10 +469,18 @@ namespace FocusTodo
             }
             else
             {
-                // 按添加时间：到期的优先，其余先加的在上、新加的排后面
+                // 按截止日期：越早到期越靠前（已逾期的自然在最前），同一天按添加时间；
+                // 没有截止日期的排在后面，也按添加时间从早到晚。
                 list.Sort(delegate (TaskItem a, TaskItem b)
                 {
-                    if (a.IsOverdue != b.IsOverdue) return a.IsOverdue ? -1 : 1;
+                    DateTime? da = a.SortDeadline;
+                    DateTime? db = b.SortDeadline;
+                    if (da.HasValue != db.HasValue) return da.HasValue ? -1 : 1;
+                    if (da.HasValue)
+                    {
+                        int byDeadline = da.Value.CompareTo(db.Value);
+                        if (byDeadline != 0) return byDeadline;
+                    }
                     return a.CreatedAt.CompareTo(b.CreatedAt);
                 });
             }

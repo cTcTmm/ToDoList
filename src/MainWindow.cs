@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text;
 using System.Threading;
 using System.Runtime.InteropServices;
@@ -9,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -31,6 +33,7 @@ namespace FocusTodo
         bool _exiting;
         Border _root;
         TextBox _input;
+        FrameworkElement _inputEditor;
         bool _selectAll;
         Border _toast;
         TextBlock _toastText;
@@ -45,11 +48,131 @@ namespace FocusTodo
         double _resizeStartH;
         double _resizeStartY;
         string _reportedSaveError;
+        const int MinimizeAnimationMs = 260;
+        const double MinimizeEndScale = 0.16;
+        const double MinimizeButtonFill = 0.82;
+        const double MinimizeMinScale = 0.02;
+        const int MinimizeShadowFadeMs = 90;
+        const int RestoreAnimationMs = 300;
+        // 缩到最小时多留几帧，等合成器真正把最后一帧（最小尺寸）呈现出来再交给系统最小化。
+        // 否则在 Rendering 回调里改完 ScaleTransform 就立刻 WindowState=Minimized，
+        // 最后几帧被丢掉：画面还停在比较大的小窗时就“啪”地消失，看起来就是闪一下。
+        const int MinimizeFinalHoldMs = 50;
+        ScaleTransform _minimizeScale;
+        Grid _minimizeRoot;
+        DropShadowEffect _holderShadow;
+        double _shadowOpacity;
+        bool _minimizeAnchoredToTaskbarButton;
+        bool _minimizing;
+        bool _restoring;
+        bool _minimizeHeld;
+        bool _deferRestoreAnimation;
+        bool _restorePending;
+        WindowState _lastWindowState = WindowState.Normal;
+        bool _loaded;
+        int _lastTaskbarAnchorRefresh;
+        // 收起 / 展开只缩放 WPF 内容（绕任务栏按钮锚点）。真实 HWND 在动画开头一次性撑成
+        // 整条路径的并集，动画期间保持不动；结束后才收回正常窗口矩形。这样既不会被 HWND 裁切，
+        // 也不会因为逐帧改窗口大小 / 位置造成旧画面被拉伸、帧间隔不匀的抖动。
+        readonly Stopwatch _animWatch = new Stopwatch();
+        bool _animHooked;
+        bool _advancing;
+        int _animDurationMs;
+        double _animFromScale;
+        double _animToScale;
+        double _animShadowFrom;
+        double _animShadowTo;
+        double _animShadowMs;
+        double _animShadowCurrent;
+        bool _minimizeSettleScheduled;
+        DispatcherTimer _minimizeSettleTimer;
+        DispatcherTimer _uncloakTimer;
+        double _currentMinScale = 1.0;
+        double _normalLeft, _normalTop, _normalWidth, _normalHeight;
+        double _currentLeft, _currentTop, _currentWidth, _currentHeight;
+        // 动画期间真实 HWND 撑到「起点与终点的并集」，整个展开/收起期间不再逐帧改窗口大小。
+        double _hostLeft, _hostTop, _hostWidth, _hostHeight;
+        double _restoreStartScale;
+        Rect _restoreStartBounds;
+        double _anchorX, _anchorY;
+        double _targetScale;
+        bool _hostCloaked;
+        bool _uncloakHooked;
+        bool _uncloakDeferred;
+        // SetWindowPos 会同步派发消息，WPF 可能在窗口还没搬完时就抛出 Rendering 回调；
+        // 这段时间里不能解除 cloak（否则 DWM 会把旧位置的表面画到新原点，闪一帧）。
+        bool _hostMoving;
+        long _lastRenderAdvanceMs;
+        DispatcherTimer _animSafetyTimer;
+
+        // ---------- 排查用诊断日志：只有环境变量 FOCUSTODO_DIAG 指向文件时才写 ----------
+        static readonly string DiagFile = Environment.GetEnvironmentVariable("FOCUSTODO_DIAG");
+        static void Diag(string s)
+        {
+            if (string.IsNullOrEmpty(DiagFile)) return;
+            try
+            {
+                System.IO.File.AppendAllText(DiagFile,
+                    DateTime.Now.ToString("HH:mm:ss.fff") + " " + s + "\r\n");
+            }
+            catch { }
+        }
 
         public AppState State { get { return _state; } }
 
         /// <summary>给自测用的只读入口。</summary>
         public Settings CurrentSettings { get { return _store.Settings; } }
+
+        bool HostIsExpanded
+        {
+            get { return _normalWidth > 0 && _normalHeight > 0 && _hostWidth > 0 && _hostHeight > 0; }
+        }
+
+        // 首次动画后，真实 HWND 会一直保持为动画并集（透明区域点击穿透），
+        // 正常窗口只是其中按原位置摆放的内容。所有业务坐标仍用下面这组正常窗口几何。
+        double UiLeft { get { return _normalWidth > 0 ? _normalLeft : Left; } }
+        double UiTop { get { return _normalWidth > 0 ? _normalTop : Top; } }
+        double UiWidth { get { return _normalWidth > 0 ? _normalWidth : (ActualWidth > 0 ? ActualWidth : Width); } }
+        double UiHeight { get { return _normalHeight > 0 ? _normalHeight : (ActualHeight > 0 ? ActualHeight : Height); } }
+
+        System.Windows.Forms.Screen CurrentScreen()
+        {
+            try
+            {
+                double sx = 1.0, sy = 1.0;
+                GetDpiScale(out sx, out sy);
+                double cx = UiLeft + UiWidth / 2.0;
+                double cy = UiTop + UiHeight / 2.0;
+                return System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(
+                    (int)Math.Round(cx * sx), (int)Math.Round(cy * sy)));
+            }
+            catch
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                    if (hwnd != IntPtr.Zero) return System.Windows.Forms.Screen.FromHandle(hwnd);
+                }
+                catch { }
+                return System.Windows.Forms.Screen.PrimaryScreen;
+            }
+        }
+
+        /// <summary>自测用：当前行内编辑的输入框及其外框（含内边距）。</summary>
+        internal TextBox PendingEditInput { get { return _input; } }
+        internal FrameworkElement PendingEditSurface { get { return _inputEditor; } }
+        internal void SaveNowForTest() { SaveNow(); }
+        internal void MoveWindowToForTest(double x, double y) { ApplyDragTarget(new System.Windows.Point(x, y)); }
+        internal void ResizeHeightForTest(double h) { ApplyLogicalHeight(h); }
+        /// <summary>自测用：模拟「鼠标捕获还挂在 _holder 上、但 _dragging 已被清零」的残留状态，再走一次 EndDrag。</summary>
+        internal void SimulateStaleCaptureForTest()
+        {
+            _holder.CaptureMouse();
+            _dragArmed = false;
+            _dragging = false;
+            EndDrag();
+        }
+        internal bool HolderMouseCapturedForTest { get { return _holder.IsMouseCaptured; } }
 
         public MainWindow(Store store)
         {
@@ -98,8 +221,13 @@ namespace FocusTodo
             _holder.HorizontalAlignment = HorizontalAlignment.Stretch;
             _holder.VerticalAlignment = VerticalAlignment.Stretch;
             HookWindowDrag();
+            HookClickAwayCommit();
 
             Grid shell = new Grid();
+            _minimizeRoot = shell;
+            _minimizeScale = new ScaleTransform(1, 1);
+            _minimizeRoot.RenderTransform = _minimizeScale;
+            _minimizeRoot.RenderTransformOrigin = new Point(0, 0);
             shell.Children.Add(_holder);
             shell.Children.Add(BuildResizeGrip());
             shell.Children.Add(BuildToast());
@@ -114,11 +242,22 @@ namespace FocusTodo
 
             Loaded += delegate
             {
+                _loaded = true;
                 Rebuild();
                 ShowStorageNotices();
+                RequestTaskbarAnchorRefresh(true);
             };
+            Activated += delegate
+            {
+                if (_loaded) RequestTaskbarAnchorRefresh(true);
+            };
+            StateChanged += OnWindowStateChanged;
             PreviewKeyDown += OnKeyDown;
-            LocationChanged += delegate { RememberBounds(); };
+            LocationChanged += delegate
+            {
+                RememberBounds();
+                if (!_minimizing && !_restoring && !_minimizeHeld) RequestTaskbarAnchorRefresh(false);
+            };
         }
 
         const double UiBuilderBaseWidth = 420;
@@ -170,7 +309,7 @@ namespace FocusTodo
 
             grip.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                _resizeStartH = Height;
+                _resizeStartH = UiHeight;
                 _resizeStartY = e.GetPosition(this).Y;
                 grip.CaptureMouse();
                 e.Handled = true;
@@ -184,9 +323,7 @@ namespace FocusTodo
                 double maxTotal = MaxH + Gap * 2;
                 if (h < minTotal) h = minTotal;
                 if (h > maxTotal) h = maxTotal;
-                Height = h;
-                _store.Settings.H = h - Gap * 2;
-                if (_root != null) _root.Height = h - Gap * 2;
+                ApplyLogicalHeight(h);
             };
             grip.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
@@ -195,6 +332,40 @@ namespace FocusTodo
                 ScheduleSave();
             };
             return grip;
+        }
+
+        void ApplyLogicalHeight(double h)
+        {
+            double minTotal = MinH + Gap * 2;
+            double maxTotal = MaxH + Gap * 2;
+            if (h < minTotal) h = minTotal;
+            if (h > maxTotal) h = maxTotal;
+            _store.Settings.H = h - Gap * 2;
+            if (_root != null) _root.Height = h - Gap * 2;
+            if (HostIsExpanded)
+            {
+                _normalHeight = h;
+                _minimizeRoot.Height = h;
+                _currentHeight = h;
+                // 调高时承载窗口可能不够高，只向下补足；原点不动，旧画面仍在原位，不会闪。
+                double needBottom = _normalTop + h;
+                if (needBottom > _hostTop + _hostHeight + 0.01)
+                {
+                    double sx = 1.0, sy = 1.0;
+                    GetDpiScale(out sx, out sy);
+                    int px = (int)Math.Round(_hostLeft * sx);
+                    int py = (int)Math.Round(_hostTop * sy);
+                    int pw = (int)Math.Round(_hostWidth * sx);
+                    int ph = (int)Math.Ceiling((needBottom - _hostTop) * sy);
+                    MoveHostPixels(px, py, pw, ph);
+                    _hostHeight = ph / sy;
+                    Height = _hostHeight;
+                }
+            }
+            else
+            {
+                Height = h;
+            }
         }
 
         FrameworkElement BuildToast()
@@ -244,8 +415,11 @@ namespace FocusTodo
             if (_tray != null) _tray.RefreshMenu(_store.Settings.Topmost);
 
             UiBuilder builder = new UiBuilder(this);
-            double w = Width - Gap * 2;
-            double h = Height - Gap * 2;
+            bool collapsible = _minimizing || _restoring || _minimizeHeld;
+            double baseW = _normalWidth > 0 ? _normalWidth : Width;
+            double baseH = _normalHeight > 0 ? _normalHeight : Height;
+            double w = baseW - Gap * 2;
+            double h = baseH - Gap * 2;
             if (w < 200) w = UiBuilderBaseWidth;
             if (h < 200) h = 680;
 
@@ -257,7 +431,9 @@ namespace FocusTodo
             sh.BlurRadius = 26;
             sh.ShadowDepth = 8;
             sh.Direction = 270;
-            sh.Opacity = th.Dark ? 0.55 : 0.18;
+            _shadowOpacity = th.Dark ? 0.55 : 0.18;
+            sh.Opacity = collapsible ? _animShadowCurrent : _shadowOpacity;
+            _holderShadow = sh;
             _holder.Effect = sh;
 
             _toast.Background = th.Dark ? Theme.B("#22E9EEF7") : Theme.B("#F2FFFFFF");
@@ -266,6 +442,7 @@ namespace FocusTodo
             _toast.BorderThickness = new Thickness(1);
 
             _input = builder.PendingInput;
+            _inputEditor = builder.PendingEditor;
             _selectAll = builder.PendingSelectAll;
             if (_input != null)
             {
@@ -816,6 +993,44 @@ namespace FocusTodo
             ShowToast("已添加「" + Shorten(title) + "」 · 点这条右侧色条可调重要度", null);
         }
 
+        /// <summary>
+        /// 行内输入时点窗口里的空白处也要保存。
+        /// TextBox 的 LostFocus 只在焦点真的移走时触发；空白背景、Border、Grid 这些
+        /// 不可聚焦的地方被点击时焦点仍留在输入框里，所以在这里按一次完整点击兜底提交。
+        /// 放在冒泡阶段、只收未被处理的左键抬起：按钮/可点控件的点击保持原样，不抢它们的点击；
+        /// 点在当前编辑框内部（含内边距、拖选文字）时不算"点空白"。
+        /// </summary>
+        void HookClickAwayCommit()
+        {
+            _holder.AddHandler(UIElement.MouseLeftButtonUpEvent,
+                new MouseButtonEventHandler(delegate(object sender, MouseButtonEventArgs e)
+                {
+                    if (!_state.IsEditing || _input == null) return;
+                    DependencyObject src = e.OriginalSource as DependencyObject;
+                    if (IsInsidePendingEditor(src)) return;
+                    CommitPendingEdit();
+                }));
+        }
+
+        bool IsInsidePendingEditor(DependencyObject source)
+        {
+            if (source == null) return false;
+            if (_input != null && (source == _input || _input.IsAncestorOf(source))) return true;
+            if (_inputEditor != null && (source == _inputEditor || _inputEditor.IsAncestorOf(source))) return true;
+            return false;
+        }
+
+        /// <summary>把当前行内输入框里的文字按各自规则提交（新建 / 改名 / 加子项 / 子项改名）。</summary>
+        void CommitPendingEdit()
+        {
+            if (!_state.IsEditing || _input == null) return;
+            string text = _input.Text;
+            if (_state.AddingTask) CommitAddTask(text);
+            else if (_state.EditingTitle != null) CommitEditTitle(_state.EditingTitle, text);
+            else if (_state.EditingSub != null) CommitAddSub(_state.EditingSub, text);
+            else if (_state.EditingSubTitle != null) CommitEditSubTitle(_state.EditingSubParent, _state.EditingSubTitle, text);
+        }
+
         public void BeginEditTitle(TaskItem t)
         {
             if (_state.EditingTitle == t) return;
@@ -873,9 +1088,774 @@ namespace FocusTodo
             Rebuild();
         }
 
+        /// <summary>标题栏「—」：走与任务栏最小化相同的收起动画。</summary>
         public void MinimizeApp()
         {
+            Diag("MinimizeApp ws=" + WindowState + " minimizing=" + _minimizing + " restoring=" + _restoring +
+                 " held=" + _minimizeHeld + " visible=" + IsVisible + " normal=" + _normalWidth + "x" + _normalHeight +
+                 " target=" + _targetScale + " captured=" + (Mouse.Captured == null ? "null" : Mouse.Captured.GetType().Name));
+            BeginMinimizeAnimation();
+        }
+
+        /// <summary>自测用：最小化动画是否正在播放。</summary>
+        public bool MinimizeAnimationActive { get { return _minimizing; } }
+
+        /// <summary>自测用：从最小化恢复时的展开动画是否正在播放。</summary>
+        public bool RestoreAnimationActive { get { return _restoring; } }
+
+        /// <summary>自测用：最小化动画当前的缩放比例。</summary>
+        public double MinimizeAnimationScale { get { return _minimizeScale.ScaleX; } }
+
+        /// <summary>自测用：本次收起动画的目标缩放比例。</summary>
+        public double MinimizeAnimationTargetScale { get { return _targetScale; } }
+
+        /// <summary>自测用：最小化动画当前的透明度。</summary>
+        public double MinimizeAnimationOpacity { get { return _minimizeRoot.Opacity; } }
+
+        /// <summary>自测用：当前缩放锚点在原窗口内容内的坐标。</summary>
+        public Point MinimizeAnimationAnchor
+        {
+            get { return new Point(_anchorX, _anchorY); }
+        }
+
+        /// <summary>自测用：本次收起是否找到了任务栏按钮作为锚点。</summary>
+        public bool MinimizeAnimationAnchoredToButton { get { return _minimizeAnchoredToTaskbarButton; } }
+
+        /// <summary>自测用：主卡片投影当前的不透明度。</summary>
+        public double MinimizeAnimationShadowOpacity
+        {
+            get { return _holderShadow == null ? 0.0 : _holderShadow.Opacity; }
+        }
+
+        /// <summary>自测用：动画过程中可见内容在屏幕上的矩形（DIP）。</summary>
+        public Rect MinimizeAnimationWindowBounds
+        {
+            get
+            {
+                if (_currentWidth > 0 && _currentHeight > 0)
+                    return new Rect(_currentLeft, _currentTop, _currentWidth, _currentHeight);
+                return new Rect(Left, Top, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+            }
+        }
+
+        /// <summary>自测用：动画期间承载内容的真实窗口（HWND）矩形（DIP）。</summary>
+        public Rect MinimizeAnimationHostBounds
+        {
+            get
+            {
+                if (_hostWidth > 0 && _hostHeight > 0)
+                    return new Rect(_hostLeft, _hostTop, _hostWidth, _hostHeight);
+                return new Rect(Left, Top, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+            }
+        }
+
+        /// <summary>自测用：动画期间锚点是否仍停留在屏幕上的任务栏按钮中心。</summary>
+        public bool MinimizeAnimationAnchorAligned
+        {
+            get
+            {
+                if (_normalWidth <= 0 || _normalHeight <= 0 || _currentMinScale <= 0) return false;
+                Rect content = MinimizeAnimationWindowBounds;
+                double anchoredX = content.Left + _currentMinScale * _anchorX;
+                double anchoredY = content.Top + _currentMinScale * _anchorY;
+                return Math.Abs(anchoredX - (_normalLeft + _anchorX)) < 0.05 &&
+                       Math.Abs(anchoredY - (_normalTop + _anchorY)) < 0.05;
+            }
+        }
+
+        /// <summary>自测用：最近一次展开动画第一帧所采用的缩放比例。</summary>
+        public double MinimizeRestoreStartScale { get { return _restoreStartScale; } }
+
+        /// <summary>自测用：最近一次展开动画第一帧的可见内容几何。</summary>
+        public Rect MinimizeRestoreStartBounds { get { return _restoreStartBounds; } }
+
+        /// <summary>任务栏按钮在屏幕上的物理像素矩形；供最小化动画定位和自测使用。</summary>
+        internal bool TryGetTaskbarButtonBounds(out Rect bounds)
+        {
+            bounds = Rect.Empty;
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                System.Windows.Forms.Screen scr = CurrentScreen();
+                if (TaskbarButton.TryGetCached(Startup.ExePath, Title, scr.Bounds, out bounds)) return true;
+                // 还没有缓存：立刻走兜底动画，同时让后台去预热，下次最小化就能对准任务栏按钮。
+                // 这里不能同步查询——那会阻塞 UI 线程，而查询本身又要等任务栏响应，实测会卡 3 秒多。
+                bounds = Rect.Empty;
+                TaskbarButton.RequestRefresh(Startup.ExePath, Title, scr.Bounds, false);
+                return false;
+            }
+            catch { return false; }
+        }
+
+        void RequestTaskbarAnchorRefresh(bool force)
+        {
+            try
+            {
+                if (force)
+                {
+                    int now = Environment.TickCount;
+                    if (_lastTaskbarAnchorRefresh != 0 &&
+                        unchecked(now - _lastTaskbarAnchorRefresh) < 10000) return;
+                    _lastTaskbarAnchorRefresh = now;
+                }
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                System.Windows.Forms.Screen scr = CurrentScreen();
+                TaskbarButton.RequestRefresh(Startup.ExePath, Title, scr.Bounds, force);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 收起窗口前先播一段短动画：保持不透明，以本窗口在任务栏上的按钮为锚点缩小，
+        /// 缩到按钮大小附近后再真正最小化。找不到按钮时退化为向任务栏底边缩。
+        /// 动画只缩放 WPF 内容根节点；真实窗口（HWND）在开头一次性扩成整个动画路径的并集，
+        /// 之后在整个动画里保持不动，所以内容不会被原窗口边缘裁掉，也不会有逐帧改窗口大小造成的抖动。
+        /// 主卡片的投影在动画开头快速淡掉，避免一起缩小时出现一圈黑晕。
+        /// 如果系统关闭了界面动画，就直接走系统最小化。
+        /// </summary>
+        void BeginMinimizeAnimation()
+        {
+            if (_minimizing) { Diag("  begin ignored: already minimizing"); return; }
+            if (WindowState == WindowState.Minimized) { Diag("  begin ignored: WindowState is Minimized"); return; }
+
+            if (!IsVisible || _minimizeRoot == null ||
+                !SystemParameters.ClientAreaAnimation)
+            {
+                Diag("  begin direct (visible=" + IsVisible + " animation=" + SystemParameters.ClientAreaAnimation + ")");
+                CancelMinimizeAnimation();
+                WindowState = WindowState.Minimized;
+                return;
+            }
+
+            EndDrag();
+            StopAnimationDriver();
+
+            double fromScale;
+            bool inAnimationHost = false;
+            if ((_restoring || _minimizeHeld) && _normalWidth > 0 && _normalHeight > 0 && _targetScale > 0)
+            {
+                // 展开播到一半（或已恢复成 Normal 但还没开始展开）又收起：
+                // 沿用原来的原位置/锚点，从当前大小接着缩，不把当前小窗口误当成正常窗口。
+                fromScale = _currentMinScale;
+                inAnimationHost = _hostWidth > 0 && _hostHeight > 0;
+            }
+            else
+            {
+                // 正常静止状态。首次动画前还没有持久承载窗口，记录真实窗口的正常几何；
+                // 之后承载窗口常驻，正常几何已经保存在 _normal*，不能从被撑大的 HWND 反推。
+                fromScale = 1.0;
+                if (!HostIsExpanded)
+                {
+                    _normalLeft = Left;
+                    _normalTop = Top;
+                    _normalWidth = ActualWidth > 0 ? ActualWidth : Width;
+                    _normalHeight = ActualHeight > 0 ? ActualHeight : Height;
+                }
+
+                double endScale;
+                Point anchor;
+                _minimizeAnchoredToTaskbarButton = TryResolveTaskbarAnchor(out anchor, out endScale);
+                _anchorX = anchor.X;
+                _anchorY = anchor.Y;
+                _targetScale = endScale;
+            }
+
+            if (_normalWidth <= 0 || _normalHeight <= 0 || _targetScale <= 0)
+            {
+                Diag("  begin direct: invalid geometry normal=" + _normalWidth + "x" + _normalHeight +
+                     " target=" + _targetScale);
+                CancelMinimizeAnimation();
+                WindowState = WindowState.Minimized;
+                return;
+            }
+
+            _restoring = false;
+            _restorePending = false;
+            StopMinimizeSettleTimer();
+            _minimizing = true;
+            _minimizeHeld = false;
+            fromScale = Math.Max(_targetScale, Math.Min(1.0, fromScale));
+
+            // 把承载窗口一次性撑到「当前大小 -> 按钮旁小窗口」整条路径的并集，
+            // 根节点仍按原尺寸布局，只改绕锚点的 ScaleTransform。
+            _minimizeRoot.Opacity = 1.0;
+            if (inAnimationHost)
+            {
+                // 展开到一半又收起：原并集已经包住“当前 -> 目标”这段路径，保持窗口不动，
+                // 直接从当前比例接着往回收，避免中途再次改 HWND 几何。
+                ApplyRootScale(fromScale);
+            }
+            else
+            {
+                EnterAnimationHost(fromScale, _targetScale, fromScale);
+            }
+            _animFromScale = fromScale;
+            _animToScale = _targetScale;
+            _animDurationMs = MinimizeAnimationMs;
+            _animShadowFrom = _holderShadow == null ? 0.0 : _holderShadow.Opacity;
+            _animShadowCurrent = _animShadowFrom;
+            _animShadowTo = 0.0;
+            _animShadowMs = MinimizeShadowFadeMs;
+            StartAnimationDriver();
+            Diag("  begin animation from=" + fromScale + " to=" + _targetScale + " anchored=" +
+                 _minimizeAnchoredToTaskbarButton + " host=" + _hostLeft + "," + _hostTop + "," + _hostWidth + "," + _hostHeight);
+        }
+
+        /// <summary>
+        /// 找出收起 / 展开动画的锚点（任务栏按钮中心）与终点缩放比例。
+        /// 找不到按钮（任务栏自动隐藏、UIAutomation 不可用）时退回朝工作区下沿中间缩，不原地淡出。
+        /// </summary>
+        bool TryResolveTaskbarAnchor(out Point anchor, out double endScale)
+        {
+            endScale = MinimizeEndScale;
+            Rect button;
+            if (_normalWidth > 0 && _normalHeight > 0 && TryGetTaskbarButtonBounds(out button))
+            {
+                // UIAutomation 的矩形是物理像素；经根节点的 PointFromScreen 转成窗口内的 DIP。
+                Point topLeft = _minimizeRoot.PointFromScreen(new Point(button.Left, button.Top));
+                Point bottomRight = _minimizeRoot.PointFromScreen(new Point(button.Right, button.Bottom));
+                anchor = new Point((topLeft.X + bottomRight.X) / 2, (topLeft.Y + bottomRight.Y) / 2);
+                double buttonW = Math.Abs(bottomRight.X - topLeft.X);
+                double buttonH = Math.Abs(bottomRight.Y - topLeft.Y);
+                double fit = Math.Min(buttonW / _normalWidth, buttonH / _normalHeight);
+                if (fit > 0)
+                    endScale = Math.Max(MinimizeMinScale, Math.Min(MinimizeEndScale, fit * MinimizeButtonFill));
+                return true;
+            }
+            anchor = new Point(_normalWidth > 0 ? _normalWidth / 2 : ActualWidth / 2,
+                _normalHeight > 0 ? Math.Max(_normalHeight, WorkArea().Bottom - _normalTop)
+                                  : Math.Max(ActualHeight, WorkArea().Bottom - Top));
+            return false;
+        }
+
+        void PinMinimizeRoot()
+        {
+            if (_minimizeRoot == null || _normalWidth <= 0 || _normalHeight <= 0) return;
+            _minimizeRoot.Width = _normalWidth;
+            _minimizeRoot.Height = _normalHeight;
+            _minimizeRoot.HorizontalAlignment = HorizontalAlignment.Left;
+            _minimizeRoot.VerticalAlignment = VerticalAlignment.Top;
+            _minimizeRoot.RenderTransformOrigin = new Point(0, 0);
+        }
+
+        /// <summary>
+        /// 比例 s 下可见内容在屏幕上的矩形。内容根节点始终按原尺寸布局在原位置，
+        /// 以锚点 a 为中心缩放：左上角 = O + (1-s)a，尺寸 = (W*s, H*s)。
+        /// </summary>
+        Rect ContentBoundsAt(double scale)
+        {
+            if (_normalWidth <= 0 || _normalHeight <= 0)
+                return new Rect(_normalLeft, _normalTop, _normalWidth, _normalHeight);
+            if (scale < 0.001) scale = 0.001;
+            if (scale > 1.0) scale = 1.0;
+            return new Rect(
+                _normalLeft + (1.0 - scale) * _anchorX,
+                _normalTop + (1.0 - scale) * _anchorY,
+                _normalWidth * scale,
+                _normalHeight * scale);
+        }
+
+        /// <summary>
+        /// 只更新内容根的缩放（GPU 合成层），不改窗口位置和大小。
+        /// 缩放中心是窗口内坐标的锚点，所以根节点在原位置不动，画面会绕着锚点放大 / 缩小。
+        /// </summary>
+        void ApplyRootScale(double scale)
+        {
+            if (_normalWidth <= 0 || _normalHeight <= 0) return;
+            if (scale < 0.001) scale = 0.001;
+            if (scale > 1.0) scale = 1.0;
+            _minimizeScale.CenterX = _anchorX;
+            _minimizeScale.CenterY = _anchorY;
+            _minimizeScale.ScaleX = scale;
+            _minimizeScale.ScaleY = scale;
+            _currentMinScale = scale;
+            Rect b = ContentBoundsAt(scale);
+            _currentLeft = b.Left;
+            _currentTop = b.Top;
+            _currentWidth = b.Width;
+            _currentHeight = b.Height;
+        }
+
+        void GetDpiScale(out double sx, out double sy)
+        {
+            sx = 1.0; sy = 1.0;
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                HwndSource src = HwndSource.FromHwnd(hwnd);
+                if (src != null && src.CompositionTarget != null)
+                {
+                    Matrix m = src.CompositionTarget.TransformToDevice;
+                    sx = m.M11;
+                    sy = m.M22;
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 把真实窗口摆到指定的物理像素矩形。动画期间只在起点 / 终点各调用一次，
+        /// 不再每一帧 SetWindowPos。
+        /// </summary>
+        void MoveHostPixels(int px, int py, int pw, int ph)
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            const uint SWP_NOZORDER = 0x0004;
+            const uint SWP_NOACTIVATE = 0x0010;
+            const uint SWP_NOOWNERZORDER = 0x0200;
+            const uint SWP_NOSENDCHANGING = 0x0400;
+            SetWindowPos(hwnd, IntPtr.Zero, px, py, Math.Max(1, pw), Math.Max(1, ph),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+        }
+
+        /// <summary>
+        /// 进入动画布局：把真实窗口一次撑到「当前可见矩形」与「结束可见矩形」的并集，
+        /// 透明部分由 AllowsTransparency 的逐像素 alpha 负责（完全透明，不挡背景）。
+        /// 内容根节点仍按正常大小布局在原位置，只靠 ScaleTransform 绕锚点缩放；
+        /// 这样整个动画期间窗口 HWND 固定不动，WPF 可以在合成线程上平滑地缩放同一份内容，
+        /// 不会出现窗口先变大、内容下一帧才追上来的撕裂 / 抖动。
+        /// </summary>
+        void EnterAnimationHost(double fromScale, double toScale, double initialScale)
+        {
+            if (_normalWidth <= 0 || _normalHeight <= 0) return;
+            Rect a = ContentBoundsAt(fromScale);
+            Rect b = ContentBoundsAt(toScale);
+            double left = Math.Min(a.Left, b.Left);
+            double top = Math.Min(a.Top, b.Top);
+            double right = Math.Max(a.Right, b.Right);
+            double bottom = Math.Max(a.Bottom, b.Bottom);
+            if (_hostWidth > 0 && _hostHeight > 0)
+            {
+                // 承载窗口只扩不缩：把现有并集也包进来。
+                // 换屏后再最小化时，新并集往往比旧并集小、原点还会往右移；那样又要改窗口几何，
+                // 原点一动 DWM 就会把旧表面摆到新原点，WPF 补新帧前有概率闪出旧画面（或空白）。
+                // 原点不动时（只把透明区域往右 / 下扩），画面始终在原位，不会闪。
+                left = Math.Min(left, _hostLeft);
+                top = Math.Min(top, _hostTop);
+                right = Math.Max(right, _hostLeft + _hostWidth);
+                bottom = Math.Max(bottom, _hostTop + _hostHeight);
+            }
+
+            double sx = 1.0, sy = 1.0;
+            GetDpiScale(out sx, out sy);
+            // 向外取整到完整物理像素，保证带抗锯齿的边缘也落在窗口里面。
+            int px = (int)Math.Floor(left * sx);
+            int py = (int)Math.Floor(top * sy);
+            int pxR = Math.Max(px + 1, (int)Math.Ceiling(right * sx));
+            int pyB = Math.Max(py + 1, (int)Math.Ceiling(bottom * sy));
+            int oldPx, oldPy;
+            if (_hostWidth > 0 && _hostHeight > 0)
+            {
+                oldPx = (int)Math.Round(_hostLeft * sx);
+                oldPy = (int)Math.Round(_hostTop * sy);
+            }
+            else
+            {
+                oldPx = (int)Math.Round(_normalLeft * sx);
+                oldPy = (int)Math.Round(_normalTop * sy);
+            }
+            // 只有承载窗口的原点真的移动时才需要遮住旧表面；只改大小、原点不动时旧画面仍在原位。
+            bool originMoves = oldPx != px || oldPy != py;
+            _hostLeft = px / sx;
+            _hostTop = py / sy;
+            _hostWidth = (pxR - px) / sx;
+            _hostHeight = (pyB - py) / sy;
+
+            PinMinimizeRoot();
+            // 根节点仍布在原窗口的原位置；真实窗口向左上额外扩出的部分用负 / 零偏移抵消。
+            _minimizeRoot.Margin = new Thickness(_normalLeft - _hostLeft, _normalTop - _hostTop, 0, 0);
+            ApplyRootScale(initialScale);
+            // 先把偏移后的布局和缩放提交给渲染树，再改真实窗口几何。
+            // 否则 SetWindowPos 会立即触发一次 WPF 合成，旧布局坐标配上新窗口原点会在左上角闪一个小残影。
+            _minimizeRoot.UpdateLayout();
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (originMoves && hwnd != IntPtr.Zero)
+            {
+                // 分层窗口移动原点时，DWM 会先把旧表面摆到新原点，直到 WPF 补上新一帧。
+                // 在 2K 任务栏按钮位于窗口左侧时，那帧旧画面就是窗口在并集左上角闪一下的残影。
+                // 先让 DWM 暂时不合成该窗口，等 WPF 按新原点画出第一帧后，在 Rendering 回调里恢复。
+                int on = 1;
+                if (DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, ref on, sizeof(int)) == 0)
+                {
+                    _hostCloaked = true;
+                    RequestUncloakAfterFrame();
+                }
+            }
+            // SetWindowPos 的同步消息泵里 WPF 就可能抛出 Rendering：此时窗口还没搬完，
+            // 若在那一刻解除 cloak，DWM 会先把旧画面画到并集左上角闪一下。
+            // 搬运期间一律不解 cloak（OnUncloakFrame / 兜底定时器都会先让路），等这次调用
+            // 返回后的下一帧再把窗口交还给合成器。
+            _hostMoving = true;
+            try { MoveHostPixels(px, py, pxR - px, pyB - py); }
+            finally { _hostMoving = false; }
+        }
+
+        void StartAnimationDriver()
+        {
+            _animWatch.Restart();
+            _lastRenderAdvanceMs = 0;
+            if (!_animHooked)
+            {
+                CompositionTarget.Rendering += OnAnimationFrame;
+                _animHooked = true;
+            }
+            if (_animSafetyTimer == null)
+            {
+                _animSafetyTimer = new DispatcherTimer(DispatcherPriority.Render);
+                _animSafetyTimer.Interval = TimeSpan.FromMilliseconds(40);
+                _animSafetyTimer.Tick += OnAnimationSafetyTick;
+            }
+            _animSafetyTimer.Stop();
+            _animSafetyTimer.Start();
+            AdvanceAnimation();
+        }
+
+        void StopAnimationDriver()
+        {
+            if (_animHooked)
+            {
+                CompositionTarget.Rendering -= OnAnimationFrame;
+                _animHooked = false;
+            }
+            if (_animSafetyTimer != null) _animSafetyTimer.Stop();
+            _animWatch.Stop();
+        }
+
+        void OnAnimationFrame(object sender, EventArgs e)
+        {
+            if (_minimizing || _restoring)
+            {
+                _lastRenderAdvanceMs = _animWatch.ElapsedMilliseconds;
+                AdvanceAnimation();
+            }
+        }
+
+        /// <summary>
+        /// 兜底驱动：Rendering 事件在个别时序下可能迟迟不来（窗口被系统隐藏、合成被挂起等）。
+        /// 超过 100ms 没有渲染帧推进动画时，就用定时器按同一个时钟补齐，保证收起 / 展开一定走完，
+        /// 不会把 _minimizing 停在 true 让之后的「最小化」按钮请求被最前面的 if (_minimizing) 挡掉。
+        /// </summary>
+        void OnAnimationSafetyTick(object sender, EventArgs e)
+        {
+            if (!_minimizing && !_restoring)
+            {
+                if (_animSafetyTimer != null) _animSafetyTimer.Stop();
+                return;
+            }
+            if (_animWatch.ElapsedMilliseconds - _lastRenderAdvanceMs < 100) return;
+            AdvanceAnimation();
+        }
+
+        /// <summary>等 WPF 提交一帧后再把窗口交还给 DWM，避免显示移动/归位前的旧画面或空帧。</summary>
+        void RequestUncloakAfterFrame()
+        {
+            if (!_hostCloaked) return;
+            if (!_uncloakHooked)
+            {
+                CompositionTarget.Rendering += OnUncloakFrame;
+                _uncloakHooked = true;
+            }
+            if (_uncloakTimer == null)
+            {
+                _uncloakTimer = new DispatcherTimer(DispatcherPriority.Send);
+                _uncloakTimer.Interval = TimeSpan.FromMilliseconds(200);
+                _uncloakTimer.Tick += delegate { UncloakHost(); };
+            }
+            _uncloakTimer.Stop();
+            _uncloakTimer.Start();
+        }
+
+        void OnUncloakFrame(object sender, EventArgs e)
+        {
+            // 这次 Rendering 是 SetWindowPos 同步消息泵里重入的：窗口还没搬完，不能解除 cloak。
+            if (_hostMoving) return;
+            // CompositionTarget.Rendering 是在这一帧真正提交给合成器之前引发的。在这里立刻解除
+            // cloak，DWM 可能还拿不到新几何下的那一帧，仍会闪一下旧表面（第一下最小化偶尔可见）。
+            // 所以把解除动作排到这一轮渲染操作结束、Dispatcher 回到消息循环之后再执行：
+            // 那时 WPF 已经把这帧交出去，再让 DWM 恢复合成。
+            if (!_uncloakDeferred)
+            {
+                _uncloakDeferred = true;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _uncloakDeferred = false;
+                    if (!_hostMoving) UncloakHost();
+                }), DispatcherPriority.Loaded);
+                return;
+            }
+            UncloakHost();
+        }
+
+        void UncloakHost()
+        {
+            if (_hostMoving) return;
+            if (_uncloakHooked)
+            {
+                CompositionTarget.Rendering -= OnUncloakFrame;
+                _uncloakHooked = false;
+            }
+            if (_uncloakTimer != null) _uncloakTimer.Stop();
+            if (!_hostCloaked) return;
+            _hostCloaked = false;
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                int off = 0;
+                DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, ref off, sizeof(int));
+            }
+            catch { }
+        }
+
+        void AdvanceAnimation()
+        {
+            if (_advancing) return;
+            if (!_minimizing && !_restoring) return;
+            _advancing = true;
+            try
+            {
+                double elapsed = _animWatch.Elapsed.TotalMilliseconds;
+                double p = _animDurationMs <= 0 ? 1.0 : Math.Min(1.0, Math.Max(0.0, elapsed / _animDurationMs));
+                bool wasMinimizing = _minimizing;
+                double eased;
+                if (wasMinimizing) eased = p * p;                       // QuadraticEase EaseIn
+                else eased = 1.0 - (1.0 - p) * (1.0 - p);              // QuadraticEase EaseOut
+
+                double scale = _animFromScale + (_animToScale - _animFromScale) * eased;
+                ApplyRootScale(scale);
+
+                if (_holderShadow != null)
+                {
+                    double sp = _animShadowMs <= 0 ? 1.0 : Math.Min(1.0, elapsed / _animShadowMs);
+                    double se = 1.0 - (1.0 - sp) * (1.0 - sp);
+                    _animShadowCurrent = _animShadowFrom + (_animShadowTo - _animShadowFrom) * se;
+                    _holderShadow.Opacity = _animShadowCurrent;
+                }
+
+                if (p >= 1.0)
+                {
+                    if (wasMinimizing)
+                    {
+                        // 先停在最小尺寸让它真正上屏，延迟一小段时间再交给系统最小化。
+                        ApplyRootScale(_animToScale);
+                        ScheduleMinimizeCompletion();
+                    }
+                    else CompleteRestoreAnimation();
+                }
+            }
+            finally
+            {
+                _advancing = false;
+            }
+        }
+
+        void ScheduleMinimizeCompletion()
+        {
+            if (_minimizeSettleScheduled) return;
+            _minimizeSettleScheduled = true;
+            if (_minimizeSettleTimer == null)
+            {
+                _minimizeSettleTimer = new DispatcherTimer(DispatcherPriority.Render);
+                _minimizeSettleTimer.Interval = TimeSpan.FromMilliseconds(MinimizeFinalHoldMs);
+                _minimizeSettleTimer.Tick += delegate
+                {
+                    if (_minimizeSettleTimer != null) _minimizeSettleTimer.Stop();
+                    if (_minimizing && _minimizeSettleScheduled) CompleteMinimizeAnimation();
+                };
+            }
+            _minimizeSettleTimer.Stop();
+            _minimizeSettleTimer.Start();
+        }
+
+        void StopMinimizeSettleTimer()
+        {
+            _minimizeSettleScheduled = false;
+            if (_minimizeSettleTimer != null) _minimizeSettleTimer.Stop();
+        }
+
+        void CompleteMinimizeAnimation()
+        {
+            StopAnimationDriver();
+            StopMinimizeSettleTimer();
+            _minimizing = false;
+            _minimizeHeld = true;
+            ApplyRootScale(_targetScale);
+            _animShadowCurrent = 0.0;
+            if (_holderShadow != null) _holderShadow.Opacity = 0.0;
+            // 承载窗口保持这个动画并集矩形不动，只交给系统最小化。
+            // 恢复时不用再改窗口位置 / 大小，第一帧就直接按当前缩放渲染在按钮上方，不会出现
+            // "窗口先被拉大、旧画面被系统拉伸一帧" 的残影。
+            Diag("CompleteMinimizeAnimation -> WindowState=Minimized");
             WindowState = WindowState.Minimized;
+        }
+
+        /// <summary>
+        /// 从最小化恢复（任务栏按钮、托盘、快捷键、二次启动唤回都走 WindowState 变化）时，
+        /// 可见内容沿用收起末帧的小比例（同一个任务栏按钮锚点），在固定并集窗口里只靠
+        /// ScaleTransform 放大回原大小和原位，投影随之淡入。全程不移动 / 缩放真实窗口。
+        /// </summary>
+        void PlayRestoreAnimation()
+        {
+            if (_minimizing || _restoring) return;
+            if (WindowState != WindowState.Normal) return;
+            if (!IsVisible || _minimizeRoot == null)
+            {
+                if (_minimizeHeld) ResetMinimizeVisuals();
+                return;
+            }
+            if (ActualWidth <= 0 || ActualHeight <= 0) return;
+            if (!SystemParameters.ClientAreaAnimation)
+            {
+                if (_minimizeHeld) ResetMinimizeVisuals();
+                return;
+            }
+
+            if (_normalWidth <= 0 || _normalHeight <= 0)
+            {
+                // 没经过自定义收起（例如系统直接最小化后恢复）时，以当前恢复出来的正常窗口为原位置。
+                _normalLeft = Left;
+                _normalTop = Top;
+                _normalWidth = ActualWidth;
+                _normalHeight = ActualHeight;
+            }
+            if (_targetScale <= 0)
+            {
+                double endScale;
+                Point anchor;
+                _minimizeAnchoredToTaskbarButton = TryResolveTaskbarAnchor(out anchor, out endScale);
+                _anchorX = anchor.X;
+                _anchorY = anchor.Y;
+                _targetScale = endScale;
+            }
+
+            StopAnimationDriver();
+            double startScale = Math.Min(1.0, Math.Max(MinimizeMinScale, _targetScale));
+            _minimizing = false;
+            _restoring = true;
+            _minimizeHeld = false;
+            _minimizeRoot.Opacity = 1.0;
+            // 第一帧绘制前就把窗口撑到整个展开路径的并集，内容仍从按钮旁的小比例开始。
+            // 整个展开过程中窗口不再移动 / 缩放，只由 WPF 对固定内容做缩放。
+            EnterAnimationHost(startScale, 1.0, startScale);
+            _restoreStartScale = startScale;
+            _restoreStartBounds = ContentBoundsAt(startScale);
+
+            _animFromScale = startScale;
+            _animToScale = 1.0;
+            _animDurationMs = RestoreAnimationMs;
+            _animShadowFrom = _holderShadow == null ? 0.0 : _holderShadow.Opacity;
+            _animShadowCurrent = _animShadowFrom;
+            _animShadowTo = _shadowOpacity;
+            _animShadowMs = RestoreAnimationMs;
+            StartAnimationDriver();
+        }
+
+        void CompleteRestoreAnimation()
+        {
+            StopAnimationDriver();
+            _restoring = false;
+            _minimizeHeld = false;
+            ResetMinimizeVisuals();
+        }
+
+        void OnWindowStateChanged(object sender, EventArgs e)
+        {
+            WindowState now = WindowState;
+            WindowState previous = _lastWindowState;
+            _lastWindowState = now;
+            Diag("StateChanged " + previous + " -> " + now + " minimizing=" + _minimizing + " restoring=" + _restoring +
+                 " held=" + _minimizeHeld);
+            if (now == WindowState.Normal && previous == WindowState.Minimized)
+            {
+                if (_minimizing)
+                {
+                    // 收起动画还没播完，窗口却被系统恢复了（Win+D / 任务视图 / 别的程序改状态）。
+                    // 这时不能保留 _minimizing：之后点最小化会在 BeginMinimizeAnimation 最前面的
+                    // if (_minimizing) return 被直接挡掉，按钮就像失效了一样。
+                    // 按中途取消处理：停驱动、复位画面，再照常播展开动画。
+                    StopAnimationDriver();
+                    StopMinimizeSettleTimer();
+                    _minimizing = false;
+                    _minimizeHeld = false;
+                    _restorePending = false;
+                    ResetMinimizeVisuals();
+                }
+                // ShowFromTray 里设置回 Normal 后还要抢前台（AttachThreadInput 可能阻塞几十毫秒）。
+                // 这段时间先保持收起末帧的小画面，等前台处理完、方法返回前再启动展开动画，
+                // 否则动画会在抢前台时卡住一大段，回来再跳着放大，看起来就是展开抖动。
+                if (_deferRestoreAnimation) _restorePending = true;
+                else PlayRestoreAnimation();
+            }
+        }
+
+        void CancelMinimizeAnimation()
+        {
+            _restorePending = false;
+            UncloakHost();
+            if (!_minimizing && !_restoring) return;
+            StopAnimationDriver();
+            _minimizing = false;
+            _restoring = false;
+            _minimizeHeld = false;
+            ResetMinimizeVisuals();
+        }
+
+        void ResetMinimizeVisuals()
+        {
+            StopAnimationDriver();
+            StopMinimizeSettleTimer();
+            UncloakHost();
+            if (_minimizeScale == null || _minimizeRoot == null) return;
+            _minimizeScale.CenterX = 0;
+            _minimizeScale.CenterY = 0;
+            _minimizeScale.ScaleX = 1;
+            _minimizeScale.ScaleY = 1;
+            _minimizeRoot.Opacity = 1;
+            _animFromScale = _animToScale = 1.0;
+            _animShadowFrom = _animShadowTo = _shadowOpacity;
+            _animShadowCurrent = _shadowOpacity;
+            _animShadowMs = 0;
+            _currentMinScale = 1.0;
+            _minimizeHeld = false;
+            if (_holderShadow != null) _holderShadow.Opacity = _shadowOpacity;
+
+            if (HostIsExpanded)
+            {
+                // 承载窗口常驻：完成后不把 HWND 缩回去、不移动原点，只把内容恢复为正常比例。
+                // 上一帧的可见内容已与原位、原大小完全重合，收尾因此没有任何几何交接帧，
+                // 不会出现 2K 屏上「窗口先空一帧/跳到左上角再回来」的闪动。
+                _minimizeRoot.Margin = new Thickness(_normalLeft - _hostLeft, _normalTop - _hostTop, 0, 0);
+                _minimizeRoot.Width = _normalWidth;
+                _minimizeRoot.Height = _normalHeight;
+                _minimizeRoot.HorizontalAlignment = HorizontalAlignment.Left;
+                _minimizeRoot.VerticalAlignment = VerticalAlignment.Top;
+                _minimizeRoot.RenderTransformOrigin = new Point(0, 0);
+                _currentLeft = _normalLeft;
+                _currentTop = _normalTop;
+                _currentWidth = _normalWidth;
+                _currentHeight = _normalHeight;
+                _minimizeAnchoredToTaskbarButton = false;
+                _anchorX = 0;
+                _anchorY = 0;
+                _targetScale = 0;
+                return;
+            }
+
+            // 还没进入过动画承载窗口：仍是普通窗口自己，恢复默认 Stretch 布局。
+            _minimizeRoot.Margin = new Thickness(0);
+            _minimizeRoot.Width = double.NaN;
+            _minimizeRoot.Height = double.NaN;
+            _minimizeRoot.HorizontalAlignment = HorizontalAlignment.Stretch;
+            _minimizeRoot.VerticalAlignment = VerticalAlignment.Stretch;
+            _hostLeft = _hostTop = _hostWidth = _hostHeight = 0;
+            _minimizeAnchoredToTaskbarButton = false;
+            _anchorX = 0;
+            _anchorY = 0;
+            _targetScale = 0;
+            _normalLeft = _normalTop = _normalWidth = _normalHeight = 0;
         }
 
         public void CloseApp()
@@ -919,29 +1899,46 @@ namespace FocusTodo
 
         public void ShowFromTray()
         {
+            CancelMinimizeAnimation();
             HideMiniBar();
-            Show();
-            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-
-            if (_store.Settings.Topmost)
-            {
-                Topmost = false;
-                Topmost = true;
-            }
-
-            // 管理员权限下 Activate() 常常抢不到前台，用 AttachThreadInput 强行置前
-            ForegroundHelper.Take(this);
-
-            // 焦点给窗口本身，不要落到某个控件上（否则会画出虚线焦点框）
+            bool playRestore = false;
+            _deferRestoreAnimation = true;
+            _restorePending = false;
             try
             {
-                if (Keyboard.FocusedElement is FrameworkElement)
+                Show();
+                if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+
+                if (_store.Settings.Topmost)
                 {
-                    FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
-                    if (!(fe is TextBox)) Focus();
+                    Topmost = false;
+                    Topmost = true;
                 }
+
+                // 管理员权限下 Activate() 常常抢不到前台，用 AttachThreadInput 强行置前。
+                // 这一步会阻塞 UI 线程几十毫秒，所以展开动画推迟到它完成后再启动。
+                ForegroundHelper.Take(this);
+
+                // 焦点给窗口本身，不要落到某个控件上（否则会画出虚线焦点框）
+                try
+                {
+                    if (Keyboard.FocusedElement is FrameworkElement)
+                    {
+                        FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
+                        if (!(fe is TextBox)) Focus();
+                    }
+                }
+                catch { }
             }
-            catch { }
+            finally
+            {
+                _deferRestoreAnimation = false;
+                playRestore = _restorePending;
+                _restorePending = false;
+                // 抢前台和焦点处理完，再启动展开动画；从收起末帧的小画面第一帧平滑放大。
+                if (playRestore && WindowState == WindowState.Normal && IsVisible)
+                    PlayRestoreAnimation();
+            }
         }
 
         // ---------- 常驻小球（托盘不可用时的兜底） ----------
@@ -1058,6 +2055,7 @@ namespace FocusTodo
 
         void OnClosing(object sender, CancelEventArgs e)
         {
+            CancelMinimizeAnimation();
             SaveNow();
 
             if (!_exiting && _store.Settings.CloseToTray)
@@ -1237,6 +2235,7 @@ namespace FocusTodo
 
         bool _dragArmed;
         bool _dragging;
+        bool _endingDrag;
         System.Windows.Point _dragStartCursor;
         double _dragStartLeft, _dragStartTop;
 
@@ -1244,13 +2243,25 @@ namespace FocusTodo
         {
             _holder.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                if (!CanStartDrag(e.GetPosition(_holder), e.ClickCount, e.OriginalSource as DependencyObject)) return;
+                // 上一次拖动若没走到正常收尾，捕获可能还挂在 _holder 上（WPF 会把窗口内所有
+                // 鼠标事件都发给捕获元素：按钮全点不动、窗口还能拖，点别的窗口才恢复）。
+                // 新的按下说明上一轮手势已经结束；此刻并不在拖动中，先把残留捕获放掉。
+                if (_holder.IsMouseCaptured && !_dragging)
+                {
+                    Diag("stale capture cleared on mouse down");
+                    _holder.ReleaseMouseCapture();
+                }
+                bool canDrag = CanStartDrag(e.GetPosition(_holder), e.ClickCount, e.OriginalSource as DependencyObject);
+                Diag("down canDrag=" + canDrag + " clickCount=" + e.ClickCount +
+                     " src=" + (e.OriginalSource == null ? "null" : e.OriginalSource.GetType().Name) +
+                     " captured=" + _holder.IsMouseCaptured);
+                if (!canDrag) return;
 
                 _dragArmed = true;
                 _dragging = false;
                 _dragStartCursor = CursorPos.ScreenDip(this);
-                _dragStartLeft = Left;
-                _dragStartTop = Top;
+                _dragStartLeft = UiLeft;
+                _dragStartTop = UiTop;
             };
 
             _holder.PreviewMouseMove += delegate(object s, MouseEventArgs e)
@@ -1258,8 +2269,12 @@ namespace FocusTodo
                 if (!_dragArmed) return;
                 if (e.LeftButton != MouseButtonState.Pressed)
                 {
-                    _dragArmed = false;
-                    _dragging = false;
+                    Diag("move: LeftButton=" + e.LeftButton + " -> cancel drag (dragging was " + _dragging +
+                         ", captured=" + _holder.IsMouseCaptured + ")");
+                    // 走 EndDrag：它会把还拿在手里的鼠标捕获放掉。旧写法只清了 _dragging，
+                    // 等真正的 mouse up 到达时 EndDrag 见 _dragging 已 false 就跳过
+                    // ReleaseMouseCapture()，捕获从此永远挂在 _holder 上。
+                    EndDrag();
                     return;
                 }
 
@@ -1272,28 +2287,63 @@ namespace FocusTodo
                     if (Math.Abs(dx) < DragThreshold && Math.Abs(dy) < DragThreshold) return;
                     _dragging = true;
                     _holder.CaptureMouse();
+                    Diag("drag start captured=" + _holder.IsMouseCaptured);
                 }
 
-                System.Windows.Point target = SnapToEdges(_dragStartLeft + dx, _dragStartTop + dy, Width, Height, WorkArea(), SnapDistance);
-                Left = target.X;
-                Top = target.Y;
+                System.Windows.Point target = SnapToEdges(_dragStartLeft + dx, _dragStartTop + dy, UiWidth, UiHeight, WorkArea(), SnapDistance);
+                ApplyDragTarget(target);
             };
 
             _holder.PreviewMouseLeftButtonUp += delegate
             {
+                Diag("up dragging=" + _dragging + " captured=" + _holder.IsMouseCaptured);
                 EndDrag();
             };
             _holder.LostMouseCapture += delegate
             {
+                Diag("lost capture dragging=" + _dragging);
                 EndDrag();
             };
         }
 
+        void ApplyDragTarget(System.Windows.Point target)
+        {
+            if (HostIsExpanded)
+            {
+                // 承载窗口与可见内容一起平移；透明并集/可见内容的相对位置保持不变。
+                double ddx = target.X - _normalLeft;
+                double ddy = target.Y - _normalTop;
+                _normalLeft = target.X;
+                _normalTop = target.Y;
+                _hostLeft += ddx;
+                _hostTop += ddy;
+                _currentLeft = target.X;
+                _currentTop = target.Y;
+                Left = _hostLeft;
+                Top = _hostTop;
+            }
+            else
+            {
+                Left = target.X;
+                Top = target.Y;
+            }
+        }
+
         void EndDrag()
         {
-            if (_dragging && _holder.IsMouseCaptured) _holder.ReleaseMouseCapture();
-            _dragArmed = false;
-            _dragging = false;
+            if (_endingDrag) return;
+            _endingDrag = true;
+            try
+            {
+                _dragArmed = false;
+                _dragging = false;
+                // 只要还拿着捕获就放开，不能以 _dragging 为条件：拖动途中被判为“已松手”的
+                // 分支会把 _dragging 置回 false，旧写法从此不再释放捕获——所有按钮的鼠标
+                // 事件都被重定向给 _holder 而失效，但窗口还能拖（拖拽逻辑也在 _holder 上）。
+                if (_holder.IsMouseCaptured) _holder.ReleaseMouseCapture();
+            }
+            finally { _endingDrag = false; }
+            Diag("EndDrag capturedNow=" + _holder.IsMouseCaptured);
         }
 
         const double SnapDistance = 14.0;
@@ -1303,8 +2353,7 @@ namespace FocusTodo
         {
             try
             {
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                System.Windows.Forms.Screen scr = System.Windows.Forms.Screen.FromHandle(hwnd);
+                System.Windows.Forms.Screen scr = CurrentScreen();
                 System.Drawing.Rectangle wa = scr.WorkingArea;      // 设备像素
                 return ToDip(new Rect(wa.Left, wa.Top, wa.Width, wa.Height));
             }
@@ -1444,16 +2493,28 @@ namespace FocusTodo
         void RememberBounds()
         {
             if (WindowState != WindowState.Normal) return;
-            _store.Settings.X = Left;
-            _store.Settings.Y = Top;
+            if (_minimizing || _restoring || _minimizeHeld) return;
+            _store.Settings.X = UiLeft;
+            _store.Settings.Y = UiTop;
             ScheduleSave();
         }
 
         void SaveNow()
         {
-            _store.Settings.X = Left;
-            _store.Settings.Y = Top;
-            _store.Settings.H = Height - Gap * 2;
+            // 一旦展开过动画承载窗口，真实 HWND 就一直是透明并集；
+            // 存盘必须用正常窗口的位置和高度，不能把并集尺寸写进去。
+            if (_normalWidth > 0 && _normalHeight > 0)
+            {
+                _store.Settings.X = _normalLeft;
+                _store.Settings.Y = _normalTop;
+                _store.Settings.H = _normalHeight - Gap * 2;
+            }
+            else
+            {
+                _store.Settings.X = Left;
+                _store.Settings.Y = Top;
+                _store.Settings.H = Height - Gap * 2;
+            }
             _store.Save();
             CheckStorage();
         }
@@ -1491,6 +2552,8 @@ namespace FocusTodo
         {
             base.OnSourceInitialized(e);
             IntPtr handle = new WindowInteropHelper(this).Handle;
+            EnsureTaskbarMinimize(handle);
+            DisableDwmTransitions(handle);
             HwndSource src = HwndSource.FromHwnd(handle);
             if (src != null) src.AddHook(WndProc);
 
@@ -1514,15 +2577,74 @@ namespace FocusTodo
 
         static readonly int TaskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
 
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+        static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        /// <summary>
+        /// 收起 / 展开动画完全由自己播（WPF 缩放 + 任务栏按钮锚点）。禁用 DWM 原生的最小化 /
+        /// 恢复过渡，否则自定义收拢结束后系统还会再播一段「飞向任务栏」，竖向看起来像分开的两段。
+        /// </summary>
+        static void DisableDwmTransitions(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int on = 1;
+                DwmSetWindowAttribute(hwnd, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, ref on, sizeof(int));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// WindowStyle=None 的无边框窗口默认没有 WS_MINIMIZEBOX，
+        /// 任务栏会因此不把「点击当前窗口的按钮」当成最小化。补上这个样式即可恢复系统行为；
+        /// 窗口没有非客户区，所以不会出现额外的系统标题栏或按钮。
+        /// </summary>
+        static void EnsureTaskbarMinimize(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            const int GWL_STYLE = -16;
+            const int WS_MINIMIZEBOX = 0x00020000;
+            int style = GetWindowLong(hwnd, GWL_STYLE);
+            if ((style & WS_MINIMIZEBOX) != 0) return;
+            SetWindowLong(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX);
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0037);
+        }
+
         IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             const int WM_SETTINGCHANGE = 0x001A;
+            const int WM_SYSCOMMAND = 0x0112;
+            const int SC_MINIMIZE = 0xF020;
+            const int SC_RESTORE = 0xF120;
 
             if (msg == GlobalHotkey.WM_HOTKEY)
             {
                 ToggleWindowVisibility();
                 handled = true;
                 return IntPtr.Zero;
+            }
+            int sysCommand = (int)(wParam.ToInt64() & 0xFFF0);
+            if (msg == WM_SYSCOMMAND && sysCommand == SC_MINIMIZE)
+            {
+                // 任务栏点击当前窗口、系统菜单最小化都先播收起动画，播放完再真正最小化。
+                handled = true;
+                BeginMinimizeAnimation();
+                return IntPtr.Zero;
+            }
+            if (msg == WM_SYSCOMMAND && sysCommand == SC_RESTORE)
+            {
+                // 动画还没播完就被恢复（例如再次点击任务栏）：立刻把外观还原，再交给系统恢复。
+                CancelMinimizeAnimation();
             }
             if (msg == TaskbarCreatedMessage && TaskbarCreatedMessage != 0)
             {
@@ -1550,6 +2672,7 @@ namespace FocusTodo
             // 得按第二次才隐藏 —— 就是"没选中软件时要摁两次"的原因。
             if (IsVisible && WindowState != WindowState.Minimized)
             {
+                CancelMinimizeAnimation();
                 // 托盘可用就缩到托盘，不可用就缩成小球，别让它藏得没影
                 if (_tray.Available)
                 {

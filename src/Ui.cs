@@ -66,6 +66,7 @@ namespace FocusTodo
     {
         readonly IUiHost H;
         public TextBox PendingInput;
+        public FrameworkElement PendingEditor;
         public bool PendingSelectAll;
 
         public UiBuilder(IUiHost host) { H = host; }
@@ -347,7 +348,7 @@ namespace FocusTodo
                 left.Children.Add(lbl);
 
                 Border c1 = Chip(th, "时间", S.Sort == "time");
-                c1.ToolTip = "按添加时间排序：先加的在前，新加的排后面";
+                c1.ToolTip = "按截止日期排序：离到期越近越靠前；没有截止日期的按添加时间排序";
                 Clickable(c1, delegate { H.SetSort("time"); });
                 left.Children.Add(c1);
 
@@ -551,7 +552,7 @@ namespace FocusTodo
             holder.Margin = new Thickness(9, 0, 0, 0);
             holder.VerticalAlignment = VerticalAlignment.Center;
 
-            TextBlock ph = T("写一条待办，回车保存", 12.8, th.TextTertiary);
+            TextBlock ph = T("写一条待办，回车或点空白保存", 12.8, th.TextTertiary);
             ph.IsHitTestVisible = false;
             holder.Children.Add(ph);
 
@@ -586,6 +587,7 @@ namespace FocusTodo
 
             box.Child = g;
             PendingInput = tb;
+            PendingEditor = box;
             return box;
         }
 
@@ -699,6 +701,7 @@ namespace FocusTodo
                 box.Child = tb;
                 titleWrap.Child = box;
                 PendingInput = tb;
+                PendingEditor = box;
                 PendingSelectAll = true;
             }
             else
@@ -1018,6 +1021,7 @@ namespace FocusTodo
                     ibox.Child = stb;
                     titleBox.Child = ibox;
                     PendingInput = stb;
+                    PendingEditor = ibox;
                     PendingSelectAll = true;
                 }
                 else
@@ -1153,6 +1157,7 @@ namespace FocusTodo
 
                 sp.Children.Add(row);
                 PendingInput = tb;
+                PendingEditor = row;
             }
             else
             {
@@ -1380,11 +1385,15 @@ namespace FocusTodo
             };
 
             Grid layer = new Grid();
-            layer.Width = w;
-            layer.Height = h;
+            // 主卡片有 1px 边框且圆角在边框内侧；遮罩按边框内的可用区域铺满，
+            // 不能比内区更大（否则会被布局裁成方角），再配合 backdrop 的圆角收边。
+            layer.Width = w - 2;
+            layer.Height = h - 2;
 
             Border backdrop = new Border();
             backdrop.Background = Theme.B("#A6000000");
+            // 遮罩要跟着主卡片的圆角收边，否则会把四个圆角填成直角，像给窗口外面又套了个方框。
+            backdrop.CornerRadius = new CornerRadius(13);
             backdrop.MouseLeftButtonUp += delegate { H.CloseTaskSettings(); };
             layer.Children.Add(backdrop);
 
@@ -1674,11 +1683,14 @@ namespace FocusTodo
         FrameworkElement BuildSettings(Theme th, double w, double h)
         {
             Grid layer = new Grid();
-            layer.Width = w;
-            layer.Height = h;
+            // 同「设置」面板：按主卡片边框内的区域铺满，圆角才不会被裁掉。
+            layer.Width = w - 2;
+            layer.Height = h - 2;
 
             Border backdrop = new Border();
             backdrop.Background = Theme.B("#A6000000");
+            // 同上：遮罩不能盖到主卡片圆角以外的透明区域。
+            backdrop.CornerRadius = new CornerRadius(13);
             backdrop.Cursor = Cursors.Arrow;
             backdrop.MouseLeftButtonUp += delegate { H.CloseSettings(); };
             layer.Children.Add(backdrop);
